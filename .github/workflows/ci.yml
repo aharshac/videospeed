@@ -43,6 +43,13 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: videospeed-release-node-${{ matrix.node-version }}
-          path: release/videospeed-*.zip
+          name: videospeed-chrome-release-node-${{ matrix.node-version }}
+          path: release/videospeed-chrome-*.zip
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: videospeed-firefox-release-node-${{ matrix.node-version }}
+          path: release/videospeed-firefox-*.zip
           retention-days: 7

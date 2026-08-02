@@ -14,11 +14,17 @@ const pkg = require(path.join(rootDir, 'package.json'));
 const version = pkg.version;
 const tag = `v${version}`;
 const releaseDir = path.join(rootDir, 'release');
-const zipName = `videospeed-${version}.zip`;
-const zipPath = path.join(releaseDir, zipName);
 const curatedNotesPath = path.join(rootDir, 'docs', `release-${version}.md`);
-const artifactName = 'videospeed-release-node-22.x';
 const dryRun = process.argv.includes('--dry-run');
+
+// One CI artifact per browser build; each holds a single store-ready zip.
+const BROWSERS = ['chrome', 'firefox'];
+const RELEASE_TARGETS = BROWSERS.map((browser) => ({
+  browser,
+  zipName: `videospeed-${browser}-${version}.zip`,
+  zipPath: path.join(releaseDir, `videospeed-${browser}-${version}.zip`),
+  artifactName: `videospeed-${browser}-release-node-22.x`,
+}));
 
 function runFile(command, args) {
   return execFileSync(command, args, { encoding: 'utf-8', cwd: rootDir }).trim();
@@ -215,36 +221,44 @@ function getReleaseContext() {
 async function createRelease() {
   const { repo, notes, ciRun } = getReleaseContext();
   const artifactDir = await fs.mkdtemp(path.join(os.tmpdir(), `vsc-release-${ciRun.databaseId}-`));
-  const artifactZip = path.join(artifactDir, zipName);
   const notesFile = path.join(artifactDir, 'release-notes.md');
 
   try {
-    runFile('gh', [
-      'run',
-      'download',
-      String(ciRun.databaseId),
-      '--repo',
-      repo,
-      '--name',
-      artifactName,
-      '--dir',
-      artifactDir,
-    ]);
-    check(
-      'CI artifact',
-      await fs.pathExists(artifactZip),
-      `${zipName} was not present in ${artifactName}`
-    );
-
-    const archive = inspectReleaseZip(artifactZip, version);
     console.log(`✅ Exact-commit CI: ${ciRun.url}`);
-    console.log(`✅ CI artifact SHA-256: ${archive.sha256}`);
+
+    // Every browser artifact must download and verify before anything is
+    // published, so a partial release can never reach the draft.
+    const verified = [];
+    for (const target of RELEASE_TARGETS) {
+      const targetDir = path.join(artifactDir, target.browser);
+      runFile('gh', [
+        'run',
+        'download',
+        String(ciRun.databaseId),
+        '--repo',
+        repo,
+        '--name',
+        target.artifactName,
+        '--dir',
+        targetDir,
+      ]);
+      const artifactZip = path.join(targetDir, target.zipName);
+      check(
+        'CI artifact',
+        await fs.pathExists(artifactZip),
+        `${target.zipName} was not present in ${target.artifactName}`
+      );
+
+      const archive = inspectReleaseZip(artifactZip, version);
+      console.log(`✅ CI artifact SHA-256 (${target.browser}): ${archive.sha256}`);
+      verified.push({ ...target, artifactZip });
+    }
 
     const args = [
       'release',
       'create',
       tag,
-      zipPath,
+      ...verified.map((target) => target.zipPath),
       '--repo',
       repo,
       '--title',
@@ -257,12 +271,16 @@ async function createRelease() {
 
     if (dryRun) {
       console.log(`✅ Release inputs verified for ${tag}`);
-      console.log(`   Would create a draft in ${repo} with the verified CI artifact.`);
+      console.log(
+        `   Would create a draft in ${repo} with ${verified.length} verified CI artifacts.`
+      );
       return;
     }
 
     await fs.ensureDir(releaseDir);
-    await fs.copy(artifactZip, zipPath, { overwrite: true });
+    for (const target of verified) {
+      await fs.copy(target.artifactZip, target.zipPath, { overwrite: true });
+    }
     await fs.writeFile(notesFile, notes);
     const result = runFile('gh', args);
     console.log(`✅ Draft release created: ${result}`);

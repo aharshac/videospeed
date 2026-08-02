@@ -31,15 +31,28 @@ function validateExtension() {
 
   // Check core files
   test('manifest.json exists', existsSync(join(extensionRoot, 'manifest.json')));
+  test('manifest.chrome.json exists', existsSync(join(extensionRoot, 'manifest.chrome.json')));
+  test('manifest.firefox.json exists', existsSync(join(extensionRoot, 'manifest.firefox.json')));
   test('inject.css exists', existsSync(join(extensionRoot, 'src/styles/inject.css')));
-  test('shadow.css exists', existsSync(join(extensionRoot, 'src/styles/shadow.css')));
 
-  // Check bundled files
-  test('dist/content.js exists', existsSync(join(extensionRoot, 'dist/content.js')));
-  test('dist/inject.js exists', existsSync(join(extensionRoot, 'dist/inject.js')));
-  test('dist/background.js exists', existsSync(join(extensionRoot, 'dist/background.js')));
-  test('dist/popup.js exists', existsSync(join(extensionRoot, 'dist/popup.js')));
-  test('dist/options.js exists', existsSync(join(extensionRoot, 'dist/options.js')));
+  // Check bundled files (Chrome build; the Firefox build emits the same names)
+  test(
+    'dist/chrome/content-bridge.js exists',
+    existsSync(join(extensionRoot, 'dist/chrome/content-bridge.js'))
+  );
+  test('dist/chrome/inject.js exists', existsSync(join(extensionRoot, 'dist/chrome/inject.js')));
+  test(
+    'dist/chrome/background.js exists',
+    existsSync(join(extensionRoot, 'dist/chrome/background.js'))
+  );
+  test(
+    'dist/chrome/ui/popup/popup.js exists',
+    existsSync(join(extensionRoot, 'dist/chrome/ui/popup/popup.js'))
+  );
+  test(
+    'dist/chrome/ui/options/options.js exists',
+    existsSync(join(extensionRoot, 'dist/chrome/ui/options/options.js'))
+  );
 
   // Check source structure (still needed for unit tests)
   test('src/content/inject.js exists', existsSync(join(extensionRoot, 'src/content/inject.js')));
@@ -63,8 +76,12 @@ function validateExtension() {
       manifest.content_scripts && manifest.content_scripts.length > 0
     );
     test(
-      'Content script uses bundled file',
-      manifest.content_scripts[0].js && manifest.content_scripts[0].js[0] === 'dist/content.js'
+      'Content script uses bundled bridge',
+      manifest.content_scripts[0].js && manifest.content_scripts[0].js[0] === 'content-bridge.js'
+    );
+    test(
+      'MAIN-world runtime script declared',
+      manifest.content_scripts.some((cs) => cs.world === 'MAIN' && cs.js?.includes('inject.js'))
     );
     test(
       'Required permissions present',

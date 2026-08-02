@@ -12,6 +12,9 @@ export default [
         ...globals.node,
         ...globals.webextensions,
         chrome: 'readonly',
+        browser: 'readonly',
+        // Firefox content-script global for sharing objects with page scripts.
+        cloneInto: 'readonly',
       },
     },
     rules: {

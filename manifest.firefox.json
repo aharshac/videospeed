@@ -1,0 +1,14 @@
+{
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{7dc21f5b-6c26-4eec-96d4-1051b0b3be17}",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "background": {
+    "scripts": ["background.js"]
+  }
+}

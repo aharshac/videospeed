@@ -1,8 +1,15 @@
 /**
- * Chrome storage management utilities.
+ * Extension storage management utilities.
  *
- * Context-aware: uses chrome.storage.sync when available (extension contexts),
- * falls back to CustomEvent bridge with content-bridge.js (MAIN world).
+ * Context-aware: uses the extension storage API when available (extension
+ * contexts), falls back to the CustomEvent bridge with content-bridge.js
+ * (MAIN world).
+ *
+ * Cross-browser note: this module is bundled into BOTH the MAIN-world bundle
+ * and the extension pages, so it must never `import` webextension-polyfill —
+ * the polyfill throws on load outside an extension context. Detection is done
+ * at runtime instead: Firefox exposes a native promise-based `browser.*`,
+ * Chrome exposes callback-based `chrome.*`, and MAIN world has neither.
  */
 
 window.VSC = window.VSC || {};
@@ -10,8 +17,25 @@ window.VSC = window.VSC || {};
 if (!window.VSC.StorageManager) {
   const docEl = document.documentElement;
 
-  /** True when chrome.storage.sync is available (extension contexts). */
-  const hasChrome = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync;
+  /**
+   * The available extension storage API, or null in the MAIN world.
+   * Prefers `browser.storage` (Firefox native) over `chrome.storage`.
+   */
+  const extensionStorage = (() => {
+    if (typeof browser !== 'undefined' && browser?.storage?.sync) {
+      return browser.storage;
+    }
+    if (typeof chrome !== 'undefined' && chrome?.storage?.sync) {
+      return chrome.storage;
+    }
+    return null;
+  })();
+
+  /** True when the detected API returns Promises (`browser.*`) rather than taking callbacks. */
+  const storageIsPromiseBased =
+    extensionStorage !== null &&
+    typeof browser !== 'undefined' &&
+    browser?.storage === extensionStorage;
 
   class StorageManager {
     static errorCallback = null;
@@ -29,9 +53,14 @@ if (!window.VSC.StorageManager) {
      * @returns {Promise<Object>} Storage data
      */
     static async get(defaults = {}) {
-      if (hasChrome) {
+      if (extensionStorage) {
+        if (storageIsPromiseBased) {
+          const storage = await extensionStorage.sync.get(defaults);
+          window.VSC.logger?.debug?.('StorageManager: settings from browser.storage');
+          return storage;
+        }
         return new Promise((resolve) => {
-          chrome.storage.sync.get(defaults, (storage) => {
+          extensionStorage.sync.get(defaults, (storage) => {
             window.VSC.logger?.debug?.('StorageManager: settings from chrome.storage');
             resolve(storage);
           });
@@ -94,9 +123,22 @@ if (!window.VSC.StorageManager) {
      * @returns {Promise<void>}
      */
     static async set(data) {
-      if (hasChrome) {
+      if (extensionStorage) {
+        if (storageIsPromiseBased) {
+          try {
+            await extensionStorage.sync.set(data);
+            window.VSC.logger?.debug?.('StorageManager: saved to browser.storage');
+          } catch (error) {
+            window.VSC.logger?.error?.(`Storage save failed: ${error.message}`);
+            if (this.errorCallback) {
+              this.errorCallback(error, data);
+            }
+            throw error;
+          }
+          return;
+        }
         return new Promise((resolve, reject) => {
-          chrome.storage.sync.set(data, () => {
+          extensionStorage.sync.set(data, () => {
             if (chrome.runtime.lastError) {
               const error = new Error(`Storage failed: ${chrome.runtime.lastError.message}`);
               window.VSC.logger?.error?.(
@@ -142,9 +184,21 @@ if (!window.VSC.StorageManager) {
      * @returns {Promise<void>}
      */
     static async remove(keys) {
-      if (hasChrome) {
+      if (extensionStorage) {
+        if (storageIsPromiseBased) {
+          try {
+            await extensionStorage.sync.remove(keys);
+          } catch (error) {
+            window.VSC.logger?.error?.(`Storage remove failed: ${error.message}`);
+            if (this.errorCallback) {
+              this.errorCallback(error, { removedKeys: keys });
+            }
+            throw error;
+          }
+          return;
+        }
         return new Promise((resolve, reject) => {
-          chrome.storage.sync.remove(keys, () => {
+          extensionStorage.sync.remove(keys, () => {
             if (chrome.runtime.lastError) {
               const error = new Error(`Storage remove failed: ${chrome.runtime.lastError.message}`);
               window.VSC.logger?.error?.(
@@ -172,9 +226,21 @@ if (!window.VSC.StorageManager) {
      * @returns {Promise<void>}
      */
     static async clear() {
-      if (hasChrome) {
+      if (extensionStorage) {
+        if (storageIsPromiseBased) {
+          try {
+            await extensionStorage.sync.clear();
+          } catch (error) {
+            window.VSC.logger?.error?.(`Storage clear failed: ${error.message}`);
+            if (this.errorCallback) {
+              this.errorCallback(error, { operation: 'clear' });
+            }
+            throw error;
+          }
+          return;
+        }
         return new Promise((resolve, reject) => {
-          chrome.storage.sync.clear(() => {
+          extensionStorage.sync.clear(() => {
             if (chrome.runtime.lastError) {
               const error = new Error(`Storage clear failed: ${chrome.runtime.lastError.message}`);
               window.VSC.logger?.error?.(
@@ -198,8 +264,8 @@ if (!window.VSC.StorageManager) {
      * @param {Function} callback - Callback with changes in chrome.storage.onChanged format
      */
     static onChanged(callback) {
-      if (hasChrome) {
-        chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (extensionStorage?.onChanged) {
+        extensionStorage.onChanged.addListener((changes, areaName) => {
           if (areaName === 'sync') {
             callback(changes);
           }

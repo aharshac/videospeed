@@ -259,12 +259,12 @@ describe('content-bridge', () => {
 
     it('does not lose a request while the initial storage read is pending', async () => {
       let resolveSettings;
-      vi.spyOn(globalThis.chrome.storage.sync, 'get').mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            resolveSettings = resolve;
-          })
-      );
+      // The bridge reads through webextension-polyfill, which drives the
+      // underlying chrome.* API with a callback. Capture that callback to
+      // control when the read completes.
+      vi.spyOn(globalThis.chrome.storage.sync, 'get').mockImplementation((_keys, callback) => {
+        resolveSettings = callback;
+      });
       const { events, cleanup } = collectEvents('VSC_SETTINGS_READY');
       eventCleanup = cleanup;
 
@@ -283,12 +283,9 @@ describe('content-bridge', () => {
     it('keeps a pre-handshake disable sticky across rapid re-enable', async () => {
       let resolveSettings;
       let onChanged;
-      vi.spyOn(globalThis.chrome.storage.sync, 'get').mockImplementation(
-        () =>
-          new Promise((resolve) => {
-            resolveSettings = resolve;
-          })
-      );
+      vi.spyOn(globalThis.chrome.storage.sync, 'get').mockImplementation((_keys, callback) => {
+        resolveSettings = callback;
+      });
       vi.spyOn(globalThis.chrome.storage.onChanged, 'addListener').mockImplementation(
         (listener) => {
           onChanged = listener;
@@ -313,9 +310,13 @@ describe('content-bridge', () => {
 
     it('fails closed when the initial storage read fails', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
-      vi.spyOn(globalThis.chrome.storage.sync, 'get').mockRejectedValue(
-        new Error('storage unavailable')
-      );
+      // webextension-polyfill surfaces a failed read as a rejection driven by
+      // chrome.runtime.lastError, not by the mock returning a rejected promise.
+      vi.spyOn(globalThis.chrome.storage.sync, 'get').mockImplementation((_keys, callback) => {
+        globalThis.chrome.runtime.lastError = { message: 'storage unavailable' };
+        callback(undefined);
+        globalThis.chrome.runtime.lastError = null;
+      });
       const { events, cleanup } = collectEvents('VSC_SETTINGS_READY');
       eventCleanup = cleanup;
 
@@ -487,4 +488,96 @@ describe('content-bridge', () => {
 
   // Runtime relay shares the bridgeActive gate covered by the write and
   // lifecycle tests above; end-to-end coverage verifies the full teardown.
+
+  // =========================================================================
+  // Cross-world payload marshalling (Firefox compartment boundary)
+  // =========================================================================
+
+  describe('cross-world payload marshalling', () => {
+    it('passes details through untouched when cloneInto is absent (Chrome)', async () => {
+      const { events, cleanup } = collectEvents('VSC_SETTINGS_READY');
+      eventCleanup = cleanup;
+
+      await loadBridge();
+      await requestSettings();
+
+      expect(typeof globalThis.cloneInto).toBe('undefined');
+      expect(events).toHaveLength(1);
+      expect(events[0].detail.settings).toBeTypeOf('object');
+      expect(events[0].detail.hostname).toBeTypeOf('string');
+    });
+
+    it('clones the settings payload into the page realm when cloneInto exists (Firefox)', async () => {
+      // Firefox denies page scripts access to content-script objects, so the
+      // bridge must hand over a page-realm clone or MAIN throws on e.detail.
+      const cloneInto = vi.fn((detail) => ({ ...detail, __cloned: true }));
+      vi.stubGlobal('cloneInto', cloneInto);
+      const { events, cleanup } = collectEvents('VSC_SETTINGS_READY');
+      eventCleanup = cleanup;
+
+      await loadBridge();
+      await requestSettings();
+
+      expect(cloneInto).toHaveBeenCalledTimes(1);
+      // Second argument must be the page window — the target realm.
+      expect(cloneInto.mock.calls[0][1]).toBe(window);
+      expect(events[0].detail.__cloned).toBe(true);
+      expect(events[0].detail.settings).toBeTypeOf('object');
+    });
+
+    it('clones the abort payload for disabled sites', async () => {
+      getMockStorage().enabled = false;
+      const cloneInto = vi.fn((detail) => ({ ...detail, __cloned: true }));
+      vi.stubGlobal('cloneInto', cloneInto);
+      const { events, cleanup } = collectEvents('VSC_SETTINGS_READY');
+      eventCleanup = cleanup;
+
+      await loadBridge();
+      await requestSettings();
+
+      expect(events[0].detail).toEqual({ abort: true, __cloned: true });
+    });
+
+    it('clones relayed storage changes and lifecycle messages', async () => {
+      const cloneInto = vi.fn((detail) => ({ ...detail, __cloned: true }));
+      vi.stubGlobal('cloneInto', cloneInto);
+      const { events, cleanup } = collectEvents('VSC_STORAGE_CHANGED', 'VSC_MESSAGE');
+      eventCleanup = cleanup;
+
+      const onChanged = await loadBridge();
+      await requestSettings();
+
+      onChanged({ customCSS: { newValue: 'body{}' } }, 'sync');
+      onChanged({ enabled: { oldValue: true, newValue: false } }, 'sync');
+
+      const relayed = events.find((e) => e.type === 'VSC_STORAGE_CHANGED');
+      const teardown = events.find((e) => e.type === 'VSC_MESSAGE');
+      expect(relayed.detail.__cloned).toBe(true);
+      expect(relayed.detail.customCSS).toEqual({ newValue: 'body{}' });
+      expect(teardown.detail).toEqual({ type: 'VSC_TEARDOWN', __cloned: true });
+    });
+
+    it('fails closed with an empty payload when cloning throws', async () => {
+      // A clone failure must not throw inside the listener: MAIN treats an
+      // empty payload as "authorization unknown" and aborts, which is safe.
+      // Throwing here would leave StorageManager's promise unsettled forever.
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.stubGlobal(
+        'cloneInto',
+        vi.fn(() => {
+          throw new Error('cannot clone');
+        })
+      );
+      const { events, cleanup } = collectEvents('VSC_SETTINGS_READY');
+      eventCleanup = cleanup;
+
+      await loadBridge();
+      await requestSettings();
+
+      expect(events).toHaveLength(1);
+      // CustomEvent normalizes an undefined detail to null.
+      expect(events[0].detail).toBeNull();
+      expect(consoleError).toHaveBeenCalled();
+    });
+  });
 });

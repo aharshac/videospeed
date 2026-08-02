@@ -1,5 +1,5 @@
 /**
- * Content Bridge — ISOLATED world thin bridge for chrome.* API access.
+ * Content Bridge — ISOLATED world thin bridge for extension API access.
  *
  * Runs at document_start. Communicates with inject.js (MAIN world) via
  * CustomEvents on document.documentElement.
@@ -10,6 +10,7 @@
  *   3. Bridge responds with VSC_SETTINGS_READY once its storage snapshot is ready
  */
 
+import browser from 'webextension-polyfill';
 import { isBlacklisted } from '../utils/blacklist.js';
 import { matchSiteRule } from '../utils/site-pattern.js';
 
@@ -21,8 +22,38 @@ const SPEED_MAX = 16;
 const docEl = document.documentElement;
 let bridgeInitialized = false;
 
+/**
+ * Make a payload readable by MAIN-world listeners.
+ *
+ * Firefox isolates content-script objects from page scripts: a page listener
+ * that reads `event.detail` on an object we created here throws "Permission
+ * denied to access property". `cloneInto` exists only as a Firefox
+ * content-script global, so on Chrome — which has no such boundary — this is
+ * the identity function and behavior is unchanged.
+ *
+ * A clone failure returns undefined rather than the unreadable original, so
+ * the MAIN side takes its documented empty-payload path (fail closed) instead
+ * of throwing inside a listener and leaving a promise unsettled.
+ *
+ * @param {*} detail
+ * @returns {*} A page-readable payload, or undefined if it cannot be cloned.
+ */
+function toPageDetail(detail) {
+  if (typeof cloneInto !== 'function') {
+    return detail;
+  }
+  try {
+    return cloneInto(detail, window);
+  } catch (error) {
+    console.error('[VSC] Bridge: could not clone payload into page context:', error?.message);
+    return undefined;
+  }
+}
+
 function dispatchAbort() {
-  docEl.dispatchEvent(new CustomEvent('VSC_SETTINGS_READY', { detail: { abort: true } }));
+  docEl.dispatchEvent(
+    new CustomEvent('VSC_SETTINGS_READY', { detail: toPageDetail({ abort: true }) })
+  );
 }
 
 function init() {
@@ -46,7 +77,7 @@ function init() {
 
     // Start the read without awaiting it. The request listener is installed in
     // this same task, so MAIN cannot fire into the old listener-free window.
-    const settingsReady = chrome.storage.sync.get(null).catch((error) => {
+    const settingsReady = browser.storage.sync.get(null).catch((error) => {
       console.error('[VSC] Initial settings load failed:', error);
       return null;
     });
@@ -75,17 +106,17 @@ function init() {
         bridgeActive = true;
         docEl.dispatchEvent(
           new CustomEvent('VSC_SETTINGS_READY', {
-            detail: {
+            detail: toPageDetail({
               settings: publicSettings,
               hostname: location.hostname.replace(/^www\./, ''),
-            },
+            }),
           })
         );
       },
       { once: true }
     );
 
-    chrome.storage.onChanged.addListener((changes, namespace) => {
+    browser.storage.onChanged.addListener((changes, namespace) => {
       if (namespace !== 'sync') {
         return;
       }
@@ -97,7 +128,9 @@ function init() {
       }
       if (enabledChange?.newValue === false) {
         bridgeActive = false;
-        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: { type: 'VSC_TEARDOWN' } }));
+        docEl.dispatchEvent(
+          new CustomEvent('VSC_MESSAGE', { detail: toPageDetail({ type: 'VSC_TEARDOWN' }) })
+        );
         return;
       }
       if (!bridgeActive) {
@@ -108,15 +141,25 @@ function init() {
       delete relayChanges.enabled;
       delete relayChanges.blacklist;
       if (Object.keys(relayChanges).length > 0) {
-        docEl.dispatchEvent(new CustomEvent('VSC_STORAGE_CHANGED', { detail: relayChanges }));
+        docEl.dispatchEvent(
+          new CustomEvent('VSC_STORAGE_CHANGED', { detail: toPageDetail(relayChanges) })
+        );
       }
     });
 
-    chrome.runtime.onMessage.addListener((request) => {
+    browser.runtime.onMessage.addListener((request) => {
       if (bridgeActive) {
-        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: request }));
+        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: toPageDetail(request) }));
       }
     });
+
+    const handleWriteError = (err) => {
+      if (err?.message?.includes('Extension context invalidated')) {
+        docEl.removeEventListener('VSC_WRITE_STORAGE', handleWriteStorage);
+      } else {
+        console.warn('[VSC] Bridge storage write failed:', err?.message);
+      }
+    };
 
     const handleWriteStorage = (e) => {
       try {
@@ -133,15 +176,16 @@ function init() {
         if ('lastSpeed' in data) {
           const speed = data.lastSpeed;
           if (typeof speed === 'number' && Number.isFinite(speed)) {
-            chrome.storage.sync.set({
-              lastSpeed: Math.min(Math.max(speed, SPEED_MIN), SPEED_MAX),
-            });
+            // The polyfill returns a Promise, so an invalidated context surfaces
+            // as a rejection rather than a synchronous throw. Both paths must
+            // retire the listener, hence the duplicated handling.
+            browser.storage.sync
+              .set({ lastSpeed: Math.min(Math.max(speed, SPEED_MIN), SPEED_MAX) })
+              .catch(handleWriteError);
           }
         }
       } catch (err) {
-        if (err.message?.includes('Extension context invalidated')) {
-          docEl.removeEventListener('VSC_WRITE_STORAGE', handleWriteStorage);
-        }
+        handleWriteError(err);
       }
     };
     docEl.addEventListener('VSC_WRITE_STORAGE', handleWriteStorage);
