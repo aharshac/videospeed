@@ -1,15 +1,25 @@
 /**
- * Extension storage management utilities
- * Handles storage access in both content script and page contexts
+ * Extension storage management utilities.
+ *
+ * Context-aware: uses the extension storage API when available (extension
+ * contexts), falls back to the CustomEvent bridge with content-bridge.js
+ * (MAIN world).
+ *
+ * Cross-browser note: this module is bundled into BOTH the MAIN-world bundle
+ * and the extension pages, so it must never `import` webextension-polyfill —
+ * the polyfill throws on load outside an extension context. Detection is done
+ * at runtime instead: Firefox exposes a native promise-based `browser.*`,
+ * Chrome exposes callback-based `chrome.*`, and MAIN world has neither.
  */
 
 window.VSC = window.VSC || {};
 
 if (!window.VSC.StorageManager) {
+  const docEl = document.documentElement;
+
   /**
-   * Detect the available extension storage API.
-   * Prefer `browser.storage` (webextension-polyfill / Firefox native),
-   * fall back to `chrome.storage` (Chrome without polyfill), or null (page context).
+   * The available extension storage API, or null in the MAIN world.
+   * Prefers `browser.storage` (Firefox native) over `chrome.storage`.
    */
   const extensionStorage = (() => {
     if (typeof browser !== 'undefined' && browser?.storage?.sync) {
@@ -21,12 +31,11 @@ if (!window.VSC.StorageManager) {
     return null;
   })();
 
-  /**
-   * Whether the detected storage API returns Promises (browser.*) or uses callbacks (chrome.*).
-   * The webextension-polyfill always returns Promises via `browser.*`.
-   */
-  const storageIsPromiseBased = extensionStorage !== null &&
-    typeof browser !== 'undefined' && browser?.storage === extensionStorage;
+  /** True when the detected API returns Promises (`browser.*`) rather than taking callbacks. */
+  const storageIsPromiseBased =
+    extensionStorage !== null &&
+    typeof browser !== 'undefined' &&
+    browser?.storage === extensionStorage;
 
   class StorageManager {
     static errorCallback = null;
@@ -40,7 +49,6 @@ if (!window.VSC.StorageManager) {
     }
 
     /**
-     * Get settings from extension storage or pre-injected settings
      * @param {Object} defaults - Default values
      * @returns {Promise<Object>} Storage data
      */
@@ -48,45 +56,69 @@ if (!window.VSC.StorageManager) {
       if (extensionStorage) {
         if (storageIsPromiseBased) {
           const storage = await extensionStorage.sync.get(defaults);
-          window.VSC.logger.debug('Retrieved settings from browser.storage');
+          window.VSC.logger?.debug?.('StorageManager: settings from browser.storage');
           return storage;
         }
         return new Promise((resolve) => {
           extensionStorage.sync.get(defaults, (storage) => {
-            window.VSC.logger.debug('Retrieved settings from chrome.storage');
+            window.VSC.logger?.debug?.('StorageManager: settings from chrome.storage');
             resolve(storage);
           });
         });
-      } else {
-        // Page context - read settings from DOM bridge (content script can't share JS objects directly)
-        if (!window.VSC_settings) {
-          const settingsElement = document.getElementById('vsc-settings-data');
-          if (settingsElement && settingsElement.textContent) {
-            try {
-              window.VSC_settings = JSON.parse(settingsElement.textContent);
-              window.VSC.logger.debug('Loaded settings from script element');
-              // Clean up the element after reading
-              settingsElement.remove();
-            } catch (e) {
-              window.VSC.logger.error('Failed to parse settings from script element:', e);
-            }
-          }
-        }
-
-        if (window.VSC_settings) {
-          // Use the loaded settings
-          window.VSC.logger.debug('Using VSC_settings');
-          return Promise.resolve({ ...defaults, ...window.VSC_settings });
-        } else {
-          // Fallback to defaults if no settings available
-          window.VSC.logger.debug('No settings available, using defaults');
-          return Promise.resolve(defaults);
-        }
       }
+
+      // No chrome.storage — request settings from bridge via CustomEvent
+      return new Promise((resolve) => {
+        const onReady = (e) => {
+          docEl.removeEventListener('VSC_SETTINGS_READY', onReady);
+          clearTimeout(timeout);
+          const detail = e.detail;
+
+          // Missing bridge data means settings authorization is unknown. Fail
+          // closed rather than initializing with defaults on a disabled site.
+          if (!detail) {
+            window.VSC.logger?.error?.('StorageManager: bridge response is null (clone failed?)');
+            resolve(null);
+            return;
+          }
+
+          // Bridge signals abort for blacklisted/disabled sites.
+          if (detail.abort) {
+            window.VSC.logger?.debug?.('StorageManager: site disabled by bridge');
+            resolve(null);
+            return;
+          }
+
+          // CustomEvents are page-visible and therefore not an authentication
+          // boundary. Reject malformed payloads instead of letting `{}` or an
+          // unrelated page event silently activate MAIN with defaults.
+          if (
+            !detail.settings ||
+            typeof detail.settings !== 'object' ||
+            Array.isArray(detail.settings)
+          ) {
+            window.VSC.logger?.error?.('StorageManager: invalid settings response from bridge');
+            resolve(null);
+            return;
+          }
+
+          window.VSC.logger?.debug?.('StorageManager: settings from bridge');
+          resolve({ ...defaults, ...detail.settings });
+        };
+
+        const timeout = setTimeout(() => {
+          docEl.removeEventListener('VSC_SETTINGS_READY', onReady);
+          window.VSC.logger?.warn?.('StorageManager: settings timeout, aborting initialization');
+          resolve(null);
+        }, 2000);
+
+        docEl.addEventListener('VSC_SETTINGS_READY', onReady);
+
+        docEl.dispatchEvent(new CustomEvent('VSC_REQUEST_SETTINGS'));
+      });
     }
 
     /**
-     * Set settings in extension storage
      * @param {Object} data - Data to store
      * @returns {Promise<void>}
      */
@@ -95,9 +127,9 @@ if (!window.VSC.StorageManager) {
         if (storageIsPromiseBased) {
           try {
             await extensionStorage.sync.set(data);
-            window.VSC.logger.debug('Settings saved to browser.storage');
+            window.VSC.logger?.debug?.('StorageManager: saved to browser.storage');
           } catch (error) {
-            window.VSC.logger.error(`Storage save failed: ${error.message}`);
+            window.VSC.logger?.error?.(`Storage save failed: ${error.message}`);
             if (this.errorCallback) {
               this.errorCallback(error, data);
             }
@@ -109,51 +141,45 @@ if (!window.VSC.StorageManager) {
           extensionStorage.sync.set(data, () => {
             if (chrome.runtime.lastError) {
               const error = new Error(`Storage failed: ${chrome.runtime.lastError.message}`);
-              window.VSC.logger.error(`Chrome storage save failed: ${chrome.runtime.lastError.message}`);
-
-              // Call error callback if registered (for monitoring/telemetry)
+              window.VSC.logger?.error?.(
+                `Chrome storage save failed: ${chrome.runtime.lastError.message}`
+              );
               if (this.errorCallback) {
                 this.errorCallback(error, data);
               }
-
               reject(error);
               return;
             }
-            window.VSC.logger.debug('Settings saved to chrome.storage');
+            window.VSC.logger?.debug?.('StorageManager: saved to chrome.storage');
             resolve();
           });
         });
-      } else {
-        // Page context — only speed updates are bridged to the content script.
-        // All other settings writes go through extension contexts with direct
-        // storage access (options page, popup, background).
-        const keys = Object.keys(data);
-        if (keys.length === 1 && keys[0] === 'lastSpeed') {
-          const speed = data.lastSpeed;
-          if (typeof speed === 'number' && Number.isFinite(speed)) {
-            window.postMessage({
-              source: 'vsc-page',
-              action: 'set-speed',
-              data: { speed }
-            }, '*');
-          } else {
-            window.VSC.logger.warn('StorageManager.set: invalid lastSpeed value, ignoring');
-          }
-        } else {
-          window.VSC.logger.warn(
-            `StorageManager.set: only lastSpeed can be bridged from page context. Keys: ${keys.join(', ')}`
-          );
-        }
-
-        // Update local settings cache regardless (keeps in-memory state current)
-        window.VSC_settings = { ...window.VSC_settings, ...data };
-
-        return Promise.resolve();
       }
+
+      // Only lastSpeed can cross the trust boundary to chrome.storage
+      const keys = Object.keys(data);
+      if (keys.length === 1 && keys[0] === 'lastSpeed') {
+        const speed = data.lastSpeed;
+        if (typeof speed === 'number' && Number.isFinite(speed)) {
+          docEl.dispatchEvent(
+            new CustomEvent('VSC_WRITE_STORAGE', { detail: { lastSpeed: speed } })
+          );
+        } else {
+          window.VSC.logger?.warn?.('StorageManager.set: invalid lastSpeed value');
+        }
+      } else {
+        window.VSC.logger?.warn?.(
+          `StorageManager.set: only lastSpeed bridgeable from MAIN. Keys: ${keys.join(', ')}`
+        );
+      }
+
+      // Update local cache regardless (keeps in-memory state current)
+      window.VSC_settings = { ...window.VSC_settings, ...data };
+      return Promise.resolve();
     }
 
     /**
-     * Remove keys from extension storage
+     * Remove keys from storage.
      * @param {Array<string>} keys - Keys to remove
      * @returns {Promise<void>}
      */
@@ -162,9 +188,8 @@ if (!window.VSC.StorageManager) {
         if (storageIsPromiseBased) {
           try {
             await extensionStorage.sync.remove(keys);
-            window.VSC.logger.debug('Keys removed from storage');
           } catch (error) {
-            window.VSC.logger.error(`Storage remove failed: ${error.message}`);
+            window.VSC.logger?.error?.(`Storage remove failed: ${error.message}`);
             if (this.errorCallback) {
               this.errorCallback(error, { removedKeys: keys });
             }
@@ -176,31 +201,28 @@ if (!window.VSC.StorageManager) {
           extensionStorage.sync.remove(keys, () => {
             if (chrome.runtime.lastError) {
               const error = new Error(`Storage remove failed: ${chrome.runtime.lastError.message}`);
-              window.VSC.logger.error(`Chrome storage remove failed: ${chrome.runtime.lastError.message}`);
-
-              // Call error callback if registered (for monitoring/telemetry)
+              window.VSC.logger?.error?.(
+                `Chrome storage remove failed: ${chrome.runtime.lastError.message}`
+              );
               if (this.errorCallback) {
                 this.errorCallback(error, { removedKeys: keys });
               }
-
               reject(error);
               return;
             }
-            window.VSC.logger.debug('Keys removed from storage');
             resolve();
           });
         });
-      } else {
-        // Page context - update local cache
-        if (window.VSC_settings) {
-          keys.forEach(key => delete window.VSC_settings[key]);
-        }
-        return Promise.resolve();
       }
+      // No chrome.storage — update local cache only
+      if (window.VSC_settings) {
+        keys.forEach((key) => delete window.VSC_settings[key]);
+      }
+      return Promise.resolve();
     }
 
     /**
-     * Clear all extension storage
+     * Clear all storage.
      * @returns {Promise<void>}
      */
     static async clear() {
@@ -208,9 +230,8 @@ if (!window.VSC.StorageManager) {
         if (storageIsPromiseBased) {
           try {
             await extensionStorage.sync.clear();
-            window.VSC.logger.debug('Storage cleared');
           } catch (error) {
-            window.VSC.logger.error(`Storage clear failed: ${error.message}`);
+            window.VSC.logger?.error?.(`Storage clear failed: ${error.message}`);
             if (this.errorCallback) {
               this.errorCallback(error, { operation: 'clear' });
             }
@@ -222,51 +243,43 @@ if (!window.VSC.StorageManager) {
           extensionStorage.sync.clear(() => {
             if (chrome.runtime.lastError) {
               const error = new Error(`Storage clear failed: ${chrome.runtime.lastError.message}`);
-              window.VSC.logger.error(`Chrome storage clear failed: ${chrome.runtime.lastError.message}`);
-
-              // Call error callback if registered (for monitoring/telemetry)
+              window.VSC.logger?.error?.(
+                `Chrome storage clear failed: ${chrome.runtime.lastError.message}`
+              );
               if (this.errorCallback) {
                 this.errorCallback(error, { operation: 'clear' });
               }
-
               reject(error);
               return;
             }
-            window.VSC.logger.debug('Storage cleared');
             resolve();
           });
         });
-      } else {
-        // Page context - clear local cache
-        window.VSC_settings = {};
-        return Promise.resolve();
       }
+      window.VSC_settings = {};
+      return Promise.resolve();
     }
 
     /**
-     * Listen for storage changes
-     * @param {Function} callback - Callback function for changes
+     * @param {Function} callback - Callback with changes in chrome.storage.onChanged format
      */
     static onChanged(callback) {
-      if (extensionStorage && extensionStorage.onChanged) {
+      if (extensionStorage?.onChanged) {
         extensionStorage.onChanged.addListener((changes, areaName) => {
           if (areaName === 'sync') {
             callback(changes);
           }
         });
       } else {
-        // Page context - listen for storage changes from content script
-        window.addEventListener('message', (event) => {
-          if (event.data?.source === 'vsc-content' && event.data?.action === 'storage-changed') {
-            // Convert to storage.onChanged format
-            const changes = {};
-            for (const [key, value] of Object.entries(event.data.data)) {
-              changes[key] = { newValue: value, oldValue: window.VSC_settings?.[key] };
+        docEl.addEventListener('VSC_STORAGE_CHANGED', (e) => {
+          const changes = e.detail;
+          for (const [key, change] of Object.entries(changes)) {
+            if (change.newValue !== undefined) {
+              window.VSC_settings = window.VSC_settings || {};
+              window.VSC_settings[key] = change.newValue;
             }
-            // Update local cache
-            window.VSC_settings = { ...window.VSC_settings, ...event.data.data };
-            callback(changes);
           }
+          callback(changes);
         });
       }
     }

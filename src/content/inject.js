@@ -1,6 +1,5 @@
 /**
- * Video Speed Controller - Main Content Script
- * Modular architecture using global variables loaded via script array
+ * Video Speed Controller — Main Content Script
  */
 
 class VideoSpeedExtension {
@@ -10,6 +9,11 @@ class VideoSpeedExtension {
     this.eventManager = null;
     this.mutationObserver = null;
     this.mediaObserver = null;
+    // Deferred loadeddata listeners need explicit teardown. A listener held by
+    // a still-connected unready media element can otherwise revive a
+    // controller after extension teardown has released its dependencies.
+    this.deferredMediaListeners = new Map();
+    this.acceptingMedia = true;
     this.initialized = false;
   }
 
@@ -34,28 +38,13 @@ class VideoSpeedExtension {
       this.config = window.VSC.videoSpeedConfig;
       await this.config.load();
 
-      // Controller CSS and --vsc-domain are already injected by content-entry.js
-      // (before inject.js loads) for timing safety. For the main document, no
-      // action needed here. For iframe documents, see initializeDocument().
+      if (this.config.settings._abort) {
+        this.logger.debug('Extension disabled on this site — aborting init');
+        return;
+      }
 
-      // Initialize site handler
-      this.siteHandlerManager.initialize(document);
-
-      // Create action handler and event manager
-      this.eventManager = new this.EventManager(this.config, null);
-      this.actionHandler = new this.ActionHandler(this.config, this.eventManager);
-      this.eventManager.actionHandler = this.actionHandler; // Set circular reference
-
-      // Set up observers
-      this.setupObservers();
-
-      // Initialize when document is ready
-      this.initializeWhenReady(document, (doc) => {
-        this.initializeDocument(doc);
-      });
-
-      this.logger.info('Video Speed Controller initialized successfully');
-      this.initialized = true;
+      // Defer DOM work so page frameworks finish init before we mutate.
+      this.deferDOMWork(document);
     } catch (error) {
       this.logger.error(`Failed to initialize Video Speed Controller: ${error.message}`);
       this.logger.error(`Error stack: ${error.stack}`);
@@ -73,16 +62,7 @@ class VideoSpeedExtension {
       }
 
       window.VSC.initialized = true;
-
-      // Main document: --vsc-domain and controller CSS already injected by
-      // content-entry.js. For iframe documents, apply here.
-      if (document !== window.document) {
-        this.applyDomainStyles(document);
-      }
       this.eventManager.setupEventListeners(document);
-      if (document !== window.document) {
-        this.setupDocumentCSS(document);
-      }
 
       this.deferExpensiveOperations(document);
       this.logger.debug('Document initialization completed');
@@ -96,10 +76,13 @@ class VideoSpeedExtension {
    * @param {Document} document - Document to defer operations for
    */
   deferExpensiveOperations(document) {
-    // Use requestIdleCallback with a longer timeout to avoid blocking critical page load
     const callback = () => {
       try {
-        // Start mutation observer after page load is complete
+        if (!this.acceptingMedia) {
+          return;
+        }
+
+        // Start mutation observer — catches dynamically added media elements
         if (this.mutationObserver) {
           this.mutationObserver.start(document);
           this.logger.debug('Mutation observer started for document');
@@ -112,11 +95,9 @@ class VideoSpeedExtension {
       }
     };
 
-    // Use requestIdleCallback if available, with reasonable timeout
     if (window.requestIdleCallback) {
-      requestIdleCallback(callback, { timeout: 2000 });
+      requestIdleCallback(callback);
     } else {
-      // Fallback for browsers without requestIdleCallback
       setTimeout(callback, 100);
     }
   }
@@ -129,6 +110,10 @@ class VideoSpeedExtension {
     // Split media scanning into smaller chunks to avoid blocking
     const performChunkedScan = () => {
       try {
+        if (!this.acceptingMedia) {
+          return;
+        }
+
         // Use a lighter initial scan - avoid expensive shadow DOM traversal initially
         const lightMedia = this.mediaObserver.scanForMediaLight(document);
 
@@ -149,9 +134,8 @@ class VideoSpeedExtension {
       }
     };
 
-    // Use requestIdleCallback for the scan as well
     if (window.requestIdleCallback) {
-      requestIdleCallback(performChunkedScan, { timeout: 3000 });
+      requestIdleCallback(performChunkedScan);
     } else {
       setTimeout(performChunkedScan, 200);
     }
@@ -165,6 +149,10 @@ class VideoSpeedExtension {
     // Only do comprehensive scan if we didn't find any media with light scan
     setTimeout(() => {
       try {
+        if (!this.acceptingMedia) {
+          return;
+        }
+
         const comprehensiveMedia = this.mediaObserver.scanAll(document);
 
         comprehensiveMedia.forEach((media) => {
@@ -184,45 +172,123 @@ class VideoSpeedExtension {
   }
 
   /**
-   * Apply domain-specific styles using CSS custom properties
-   * Sets CSS custom property on :root to enable CSS-based domain targeting
-   * @param {Document} document - Document to apply styles to
+   * Defer DOM work via requestIdleCallback to yield to site frameworks
+   * before injecting CSS, controllers, and observers.
    */
-  applyDomainStyles(document) {
-    try {
-      // Strip www. prefix so CSS selectors only need the bare domain.
-      // e.g. "www.youtube.com" → "youtube.com"
-      const hostname = window.location.hostname.replace(/^www\./, '');
-      if (document.documentElement) {
-        document.documentElement.style.setProperty('--vsc-domain', `"${hostname}"`);
+  deferDOMWork(document) {
+    const doWork = () => {
+      // Disable can arrive after settings load but before this idle callback.
+      // Never let queued startup work resurrect a torn-down extension.
+      if (!this.acceptingMedia) {
+        return;
       }
-    } catch (error) {
-      this.logger.error(`Failed to apply domain styles: ${error.message}`);
+
+      this.injectControllerCSS();
+      this.setupCSSLiveUpdates();
+      this.siteHandlerManager.initialize(document);
+
+      this.eventManager = new this.EventManager(this.config, null);
+      this.actionHandler = new this.ActionHandler(this.config, this.eventManager);
+      this.eventManager.actionHandler = this.actionHandler;
+
+      this.setupObservers();
+
+      this.initializeWhenReady(document, (doc) => {
+        if (this.acceptingMedia) {
+          this.initializeDocument(doc);
+        }
+      });
+
+      this.logger.info('Video Speed Controller initialized successfully');
+      this.initialized = true;
+    };
+
+    if (window.requestIdleCallback) {
+      requestIdleCallback(doWork);
+    } else {
+      setTimeout(doWork, 0);
     }
   }
 
   /**
-   * Inject controller CSS into an iframe document.
-   * Main document CSS is handled by content-entry.js for timing safety.
-   * @param {Document} doc - iframe document
+   * Resolve domain-based CSS selectors for a hostname.
+   * Matching domains: selector stripped (rule applies unconditionally).
+   * Non-matching: entire rule removed. Stripping (vs neutering with a dead
+   * selector) ensures perf-sensitive selectors like [style*=...] inside
+   * non-matching rules never reach the browser's style invalidation engine.
+   * @param {string} css - CSS containing domain marker selectors
+   * @param {string} [hostname] - Hostname to resolve; defaults to the document host
+   * @returns {string} CSS containing only matching and unscoped rules
    */
-  injectControllerCSS(doc) {
+  preprocessDomainCSS(css, hostname = location.hostname) {
+    const normalizedHostname = hostname.replace(/^www\./, '');
+
+    // Contract: the marker appears ONCE, on the FIRST selector, and scopes
+    // the ENTIRE rule (all following selectors stay bare). Do not repeat the
+    // marker on later selectors — it would survive preprocessing as a
+    // dead selector and re-introduce the [style*=...] invalidation hazard
+    // the wrapping exists to remove (#1501).
+    return css.replace(
+      /:root\[style\*='--vsc-domain:\s*"([^"]+)"'\]([^{]*)\{([^}]*)\}/g,
+      (match, domain, selector, body) =>
+        domain === normalizedHostname ? `${selector.trim()} {${body}}` : ''
+    );
+  }
+
+  /**
+   * Inject controller CSS via adoptedStyleSheets — pure CSSOM, zero DOM
+   * mutations. <style> elements trigger page-level MutationObservers on
+   * sites with complex frameworks, breaking their internal state.
+   *
+   * Two separate sheets: _controllerSheet (built-in defaults, domain-
+   * preprocessed, never changes at runtime) and _customSheet (user
+   * additions, injected raw, live-updatable). Keeps them separate so
+   * user CSS edits don't re-preprocess the defaults.
+   */
+  injectControllerCSS() {
     try {
-      // content-entry.js already injects the authoritative version (from
-      // chrome.storage, which includes user customizations). Skip if present
-      // to avoid overwriting with defaults from the page-context bridge
-      // (which intentionally excludes controllerCSS).
-      if (doc.getElementById('vsc-controller-css')) {
+      if (this._controllerSheet) {
         return;
       }
-      const css = this.config.settings.controllerCSS ?? window.VSC.Constants.DEFAULT_CONTROLLER_CSS;
-      const style = doc.createElement('style');
-      style.id = 'vsc-controller-css';
-      style.textContent = css;
-      (doc.head || doc.documentElement).appendChild(style);
+      this._controllerSheet = new CSSStyleSheet();
+      this._controllerSheet.replaceSync(
+        this.preprocessDomainCSS(window.VSC.Constants.DEFAULT_CONTROLLER_CSS)
+      );
+      const toAdopt = [this._controllerSheet];
+
+      const customCSS = this.config.settings.customCSS || '';
+      if (customCSS) {
+        this._customSheet = new CSSStyleSheet();
+        this._customSheet.replaceSync(customCSS);
+        toAdopt.push(this._customSheet);
+      }
+
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, ...toAdopt];
     } catch (error) {
       this.logger.error(`Failed to inject controller CSS: ${error.message}`);
     }
+  }
+
+  /** Live-update the user's custom CSS when options are saved. */
+  setupCSSLiveUpdates() {
+    document.documentElement.addEventListener('VSC_STORAGE_CHANGED', (e) => {
+      if (e.detail?.customCSS?.newValue === undefined || !this._controllerSheet) {
+        return;
+      }
+      const customCSS = e.detail.customCSS.newValue || '';
+      if (customCSS) {
+        if (!this._customSheet) {
+          this._customSheet = new CSSStyleSheet();
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, this._customSheet];
+        }
+        this._customSheet.replaceSync(customCSS);
+      } else if (this._customSheet) {
+        document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+          (s) => s !== this._customSheet
+        );
+        this._customSheet = null;
+      }
+    });
   }
 
   /**
@@ -248,6 +314,11 @@ class VideoSpeedExtension {
    */
   onVideoFound(video, parent) {
     try {
+      if (!this.acceptingMedia) {
+        this.logger.debug('Skipping media attachment after extension teardown');
+        return;
+      }
+
       if (this.mediaObserver && !this.mediaObserver.isValidMediaElement(video)) {
         this.logger.debug('Video element is not valid for controller attachment');
         return;
@@ -257,6 +328,27 @@ class VideoSpeedExtension {
         this.logger.debug('Video already has controller attached');
         return;
       }
+
+      // Defer until readyState >= HAVE_CURRENT_DATA — inserting a controller
+      // too early can trigger the site's internal MutationObservers.
+      if (video.readyState < 2) {
+        if (this.deferredMediaListeners.has(video)) {
+          return;
+        }
+        this.logger.debug(
+          'Deferring controller until loadeddata (readyState=%d)',
+          video.readyState
+        );
+        const listener = () => {
+          this.deferredMediaListeners.delete(video);
+          this.onVideoFound(video, parent);
+        };
+        this.deferredMediaListeners.set(video, listener);
+        video.addEventListener('loadeddata', listener, { once: true });
+        return;
+      }
+
+      this.clearDeferredMediaListener(video);
 
       // Check if controller should start hidden based on video visibility/size
       const shouldStartHidden = this.mediaObserver
@@ -280,10 +372,37 @@ class VideoSpeedExtension {
   }
 
   /**
+   * Remove one pending loadeddata listener without retaining its media key.
+   * @param {HTMLMediaElement} video
+   * @private
+   */
+  clearDeferredMediaListener(video) {
+    const listener = this.deferredMediaListeners.get(video);
+    if (!listener) {
+      return;
+    }
+    video.removeEventListener('loadeddata', listener);
+    this.deferredMediaListeners.delete(video);
+  }
+
+  /** Remove all pending media listeners during teardown. @private */
+  clearDeferredMediaListeners() {
+    for (const [video, listener] of this.deferredMediaListeners) {
+      video.removeEventListener('loadeddata', listener);
+    }
+    this.deferredMediaListeners.clear();
+  }
+
+  /**
    * Tear down the extension: remove all controllers, stop observers, clean up listeners.
    * Counterpart to initialize() — leaves the page as if VSC was never active.
    */
   teardown() {
+    // Invalidate queued startup/media callbacks even when initialization has
+    // not yet reached the point where there are resources to clean up.
+    this.acceptingMedia = false;
+    this.clearDeferredMediaListeners();
+
     if (!this.initialized) {
       return;
     }
@@ -315,6 +434,15 @@ class VideoSpeedExtension {
       this.siteHandlerManager.cleanup();
     }
 
+    // Remove adopted controller CSS (both default and custom sheets)
+    if (document.adoptedStyleSheets) {
+      document.adoptedStyleSheets = document.adoptedStyleSheets.filter(
+        (s) => s !== this._controllerSheet && s !== this._customSheet
+      );
+    }
+    this._controllerSheet = null;
+    this._customSheet = null;
+
     this.actionHandler = null;
     this.mediaObserver = null;
     this.initialized = false;
@@ -327,6 +455,7 @@ class VideoSpeedExtension {
    */
   onVideoRemoved(video) {
     try {
+      this.clearDeferredMediaListener(video);
       if (video.vsc) {
         this.logger.debug('Removing controller from video element');
         video.vsc.remove();
@@ -335,37 +464,13 @@ class VideoSpeedExtension {
       this.logger.error(`Failed to remove video controller: ${error.message}`);
     }
   }
-
-  /**
-   * Set up CSS for iframe documents
-   * @param {Document} document - Document to set up CSS for
-   */
-  setupDocumentCSS(document) {
-    // Inject the manifest CSS (non-positioning fixes) via <link>
-    const link = document.createElement('link');
-    link.href =
-      typeof chrome !== 'undefined' && chrome.runtime
-        ? chrome.runtime.getURL('src/styles/inject.css')
-        : '/src/styles/inject.css';
-    link.type = 'text/css';
-    link.rel = 'stylesheet';
-    (document.head || document.documentElement).appendChild(link);
-
-    // Inject controller CSS (no live-update for iframes — update on refresh)
-    this.injectControllerCSS(document);
-
-    this.logger.debug('CSS injected into iframe document');
-  }
 }
 
-// Initialize extension and message handlers in an IIFE to avoid global scope pollution
 (function () {
-  // Create and initialize extension instance
   const extension = new VideoSpeedExtension();
 
-  // Message handler for popup communication via bridge
-  // Listen for messages from content script bridge
-  window.addEventListener('VSC_MESSAGE', (event) => {
+  // Lifecycle commands from bridge (popup, background, storage changes)
+  document.documentElement.addEventListener('VSC_MESSAGE', (event) => {
     const message = event.detail;
 
     // Handle namespaced VSC message types
@@ -376,11 +481,16 @@ class VideoSpeedExtension {
       switch (message.type) {
         case window.VSC.Constants.MESSAGE_TYPES.SET_SPEED:
           if (message.payload && typeof message.payload.speed === 'number') {
-            const targetSpeed = message.payload.speed;
+            const { MIN, MAX } = window.VSC.Constants.SPEED_LIMITS;
+            const targetSpeed = Math.min(Math.max(message.payload.speed, MIN), MAX);
+            const authorityBatch = extension.actionHandler.createAuthorityBatch();
             videos.forEach((video) => {
               if (video.vsc) {
-                extension.actionHandler.adjustSpeed(video, targetSpeed);
+                extension.actionHandler.adjustSpeed(video, targetSpeed, { authorityBatch });
               } else {
+                // Uncontrolled video (no vsc controller): outside the
+                // arbitration domain, direct write is the only channel.
+                // eslint-disable-next-line no-restricted-syntax
                 video.playbackRate = targetSpeed;
               }
             });
@@ -395,12 +505,18 @@ class VideoSpeedExtension {
         case window.VSC.Constants.MESSAGE_TYPES.ADJUST_SPEED:
           if (message.payload && typeof message.payload.delta === 'number') {
             const delta = message.payload.delta;
+            const authorityBatch = extension.actionHandler.createAuthorityBatch();
             videos.forEach((video) => {
               if (video.vsc) {
-                extension.actionHandler.adjustSpeed(video, delta, { relative: true });
+                extension.actionHandler.adjustSpeed(video, delta, {
+                  relative: true,
+                  authorityBatch,
+                });
               } else {
                 // Fallback for videos without controller
-                const newSpeed = Math.min(Math.max(video.playbackRate + delta, 0.07), 16);
+                const { MIN: sMin, MAX: sMax } = window.VSC.Constants.SPEED_LIMITS;
+                const newSpeed = Math.min(Math.max(video.playbackRate + delta, sMin), sMax);
+                // eslint-disable-next-line no-restricted-syntax -- uncontrolled video, outside arbitration domain
                 video.playbackRate = newSpeed;
               }
             });
@@ -411,17 +527,20 @@ class VideoSpeedExtension {
           }
           break;
 
-        case window.VSC.Constants.MESSAGE_TYPES.RESET_SPEED:
+        case window.VSC.Constants.MESSAGE_TYPES.RESET_SPEED: {
+          const authorityBatch = extension.actionHandler.createAuthorityBatch();
           videos.forEach((video) => {
             if (video.vsc) {
-              extension.actionHandler.resetSpeed(video, 1.0);
+              extension.actionHandler.resetSpeed(video, 1.0, undefined, { authorityBatch });
             } else {
+              // eslint-disable-next-line no-restricted-syntax -- uncontrolled video, outside arbitration domain
               video.playbackRate = 1.0;
             }
           });
 
           window.VSC.logger?.debug(`Reset speed on ${videos.length} media elements`);
           break;
+        }
 
         case window.VSC.Constants.MESSAGE_TYPES.TOGGLE_DISPLAY:
           if (extension.actionHandler) {
@@ -431,10 +550,6 @@ class VideoSpeedExtension {
 
         case window.VSC.Constants.MESSAGE_TYPES.TEARDOWN:
           extension.teardown();
-          break;
-
-        case window.VSC.Constants.MESSAGE_TYPES.REINIT:
-          extension.initialize();
           break;
       }
     }

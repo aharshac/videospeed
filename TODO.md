@@ -1,35 +1,36 @@
 # Bugs
 
+Reviewed against upstream `master` @ v0.11.0 after merging the new
+two-world (`world: "MAIN"`) architecture into the Firefox branch.
+
 ## High
 
 - [ ] **`restore_defaults()` crashes in error handler — `status` scoping bug**
-      `src/ui/options/options.js`: `const status` is declared inside the `try` block (~line 846)
-      but referenced in the `catch` block (~line 877). Since `const` is block-scoped, if the
+      `src/ui/options/options.js`: `const status` is declared inside the `try` block (~line 856)
+      but referenced in the `catch` block. Since `const` is block-scoped, if the
       `try` body throws, the `catch` block hits `ReferenceError: status is not defined`, hiding
       the original error and leaving the options page in a broken state.
+      _Still present upstream._
 
 ## Medium
 
-- [ ] **Test failure: `injection-bridge.test.js` — polyfill wraps sync throws in Promises**
-      The test replaces `chrome.storage.sync.set` with a synchronously-throwing function.
-      Now that `injection-bridge.js` calls `browser.storage.sync.set()` via the polyfill,
-      the polyfill wraps the call in a Promise — turning the synchronous throw into an
-      unhandled rejection that escapes the `try/catch`. The "Extension context invalidated"
-      test fails and the companion "non-invalidation errors" test produces unhandled rejections.
-
-- [ ] **`get-status` promise never resolves if page doesn't respond**
-      `src/content/injection-bridge.js` ~line 88: the `get-status` handler returns a Promise
-      that only resolves when a `status-response` window message arrives. No timeout or cleanup.
-      If the page context never responds, the Promise hangs forever, the `responseHandler`
-      listener leaks, and the messaging channel stays open indefinitely.
+- [ ] **No Firefox E2E coverage**
+      The Playwright-based Firefox E2E harness added in `af7f8dc` was reverted in
+      `3a778fb`. The `test:e2e:firefox` script and the `playwright` devDependency
+      were removed during the v0.11.0 merge because the script fell through to
+      `run-e2e.js`'s default branch and silently ran the **entire Chrome suite**
+      against `dist/chrome` while reporting as a Firefox run. Firefox is currently
+      verified only by unit tests and manual loading. Re-add a real harness before
+      claiming Firefox E2E parity.
 
 - [ ] **`build:release` scripts use POSIX env syntax — broken on Windows**
       `package.json`: `"build:release": "RELEASE=1 node scripts/build.mjs ..."` — the
       `RELEASE=1` prefix is POSIX-only. On Windows (cmd/PowerShell), this fails with
       `'RELEASE=1' is not recognized`. Needs `cross-env` or a `--release` CLI flag.
+      _Still present upstream._
 
 - [ ] **Popup `sendMessage` calls have no `.catch()` — unhandled rejections**
-      `src/ui/popup/popup.js` ~lines 140-160: `setSpeed()` and `adjustSpeed()` call
+      `src/ui/popup/popup.js`: `setSpeed()` and `adjustSpeed()` call
       `browser.tabs.sendMessage()` without `.catch()`. On internal pages (`chrome://`,
       `about:`) or when the content script isn't injected, this produces unhandled Promise
       rejections. Also, on Chrome, returning `undefined` from `onMessage` listeners causes
@@ -37,19 +38,29 @@
 
 ## Low
 
-- [ ] **`setupDocumentCSS` in `inject.js` always 404s on iframe CSS injection**
-      `src/content/inject.js` ~line 340: runs in page context where `chrome.runtime` is
-      unavailable, so the fallback `/src/styles/inject.css` resolves against the host site
-      origin (e.g., `https://youtube.com/src/styles/inject.css`), producing a 404.
-
-- [ ] **`validate-extension.js` checks for nonexistent `shadow.css`**
-      `tests/e2e/validate-extension.js` ~line 36: tests for `src/styles/shadow.css` which
-      doesn't exist. This validation always fails.
-
 - [ ] **`StorageManager.get()` missing `chrome.runtime.lastError` check**
-      `src/core/storage-manager.js` ~line 55: the Chrome callback path for `get()` doesn't
+      `src/core/storage-manager.js`: the callback (Chrome) path for `get()` doesn't
       check `chrome.runtime.lastError`, unlike `set()`, `remove()`, and `clear()` which all do.
+      The promise (Firefox) path is unaffected — the polyfill/native API rejects.
+      _Still present upstream._
 
-- [ ] **Wrong polyfill URL in `CONTRIBUTING.md`**
-      ~Line 99 links to `https://github.com/nicedoc/webextension-polyfill`. The correct repo
-      is `https://github.com/mozilla/webextension-polyfill`.
+- [ ] **Stale comment in `styles/controller-css-defaults.js`**
+      The header says non-matching domain rules get a `[data-vsc-never]` selector.
+      `inject.js` `preprocessDomainCSS()` actually deletes the whole rule.
+      _Upstream comment drift; harmless but misleading._
+
+# Resolved
+
+Fixed or made moot by the v0.11.0 merge:
+
+- ~~`injection-bridge.test.js` polyfill wraps sync throws in Promises~~ — the file was
+  replaced by `entries/content-bridge.js`. The same hazard reappeared during the
+  polyfill port and was fixed there: `handleWriteError` now handles both the
+  synchronous throw and the promise rejection. `content-bridge.test.js` stubs were
+  switched to callback style because the polyfill drives `chrome.*` with callbacks.
+- ~~`get-status` promise never resolves~~ — no `get-status` handler exists in the new bridge.
+- ~~`setupDocumentCSS` always 404s on iframe CSS injection~~ — removed; CSS now goes through
+  `adoptedStyleSheets`.
+- ~~`validate-extension.js` checks for nonexistent `shadow.css`~~ — fixed, along with the
+  stale `dist/content.js` paths, during the merge.
+- ~~Wrong polyfill URL in `CONTRIBUTING.md`~~ — corrected to `mozilla/webextension-polyfill`.

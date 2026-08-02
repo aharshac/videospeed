@@ -1,6 +1,6 @@
 /**
  * Video Controller class for managing individual video elements
- * 
+ *
  */
 
 window.VSC = window.VSC || {};
@@ -16,6 +16,13 @@ class VideoController {
     this.parent = target.parentElement || parent;
     this.config = config;
     this.actionHandler = actionHandler;
+    // Lifecycle decisions come from the document coordinator, which shares
+    // desired authority while keeping conflict state keyed by media element.
+    // Standalone construction only uses lifecycle reads, so a local fallback
+    // remains safe for controller-only tests.
+    this.arbitration =
+      (actionHandler && actionHandler.eventManager && actionHandler.eventManager.arbitration) ||
+      new window.VSC.SpeedArbitration(config, null);
     this.controlsManager = new window.VSC.ControlsManager(actionHandler, config);
     this.shouldStartHidden = shouldStartHidden;
 
@@ -52,52 +59,56 @@ class VideoController {
   }
 
   /**
-   * Initialize video speed based on settings
+   * Initialize video speed based on settings.
+   *
+   * Lifecycle writes execute WRITE + SYNC_UI only — never PERSIST (cell 6,
+   * persistence purity I2): re-asserting existing authority must not
+   * refresh it or leak an initialization value into storage.
    * @private
    */
   initializeSpeed() {
-    const targetSpeed = this.getTargetSpeed();
-
-    window.VSC.logger.debug(`Setting initial playbackRate to: ${targetSpeed}`);
-
-    // Use adjustSpeed for initial speed setting to ensure consistency
-    if (this.actionHandler && targetSpeed !== this.video.playbackRate) {
-      window.VSC.logger.debug('Setting initial speed via adjustSpeed');
-      this.actionHandler.adjustSpeed(this.video, targetSpeed, { source: 'internal' });
+    // Defer until metadata is loaded — setting playbackRate before the player
+    // has initialized can race with the site's own init sequence. Recompute
+    // the target at execution time because another player may claim a newer
+    // shared authority while this media is still loading.
+    if (this.video.readyState < 1) {
+      window.VSC.logger.debug('Deferring initializeSpeed until loadedmetadata');
+      this.handleLoadedMetadata = () => {
+        this.video.removeEventListener('loadedmetadata', this.handleLoadedMetadata);
+        this.handleLoadedMetadata = null;
+        this.applyLifecycleSpeed('loadedmetadata');
+      };
+      this.video.addEventListener('loadedmetadata', this.handleLoadedMetadata);
+      return;
     }
+
+    this.applyLifecycleSpeed('initializeSpeed');
   }
 
   /**
-   * Get target speed for video initialization and event restoration.
-   *
-   * Speed resolution (see plan.md for full state machine):
-   *   1. baseline = siteDefaultSpeed ?? 1.0   (per-site, replaces hardcoded 1.0)
-   *   2. lastSpeed wins if user has changed it (in-memory, always authoritative)
-   *   3. rememberSpeed only controls cross-session STORAGE persistence
-   *
-   * On fresh page load with rememberSpeed OFF: lastSpeed=1.0 (default) → baseline wins
-   * On fresh page load with rememberSpeed ON:  lastSpeed=stored value → lastSpeed wins
-   * During session after user changes speed:   lastSpeed=user value → lastSpeed wins
-   *
-   * @returns {number} Target speed
+   * Execute a lifecycle write only while this controller remains attached.
+   * @param {string} eventType
    * @private
    */
-  getTargetSpeed() {
-    // Layer 1: per-site baseline (replaces the hardcoded 1.0)
-    const baseline = this.config.settings.siteDefaultSpeed ?? 1.0;
-
-    // Layer 2: in-memory lastSpeed — always authoritative when user has changed it.
-    // lastSpeed is updated by setSpeed() on every user action. It reflects the
-    // current session intent regardless of rememberSpeed (which only controls
-    // cross-session STORAGE persistence, not in-memory behavior).
-    const last = this.config.settings.lastSpeed;
-    if (last && last !== 1.0) {
-      window.VSC.logger.debug(`Using lastSpeed ${last} (baseline=${baseline})`);
-      return last;
+  applyLifecycleSpeed(eventType) {
+    if (this.video.vsc !== this || !this.actionHandler) {
+      return;
     }
 
-    window.VSC.logger.debug(`Using baseline ${baseline} (lastSpeed=${last})`);
-    return baseline;
+    const targetSpeed = this.arbitration.lifecycleTarget(this.video);
+    if (targetSpeed === null) {
+      window.VSC.logger.debug(
+        `${eventType}: no authoritative target, leaving playbackRate=${this.video.playbackRate}`
+      );
+      return;
+    }
+    if (targetSpeed === this.video.playbackRate) {
+      return;
+    }
+
+    window.VSC.logger.info(`${eventType}: restoring speed to ${targetSpeed}`);
+    this.actionHandler.writeRate(this.video, targetSpeed);
+    this.actionHandler.syncIndicator(this.video, targetSpeed);
   }
 
   /**
@@ -216,23 +227,25 @@ class VideoController {
    */
   setupEventHandlers() {
     const mediaEventAction = (event) => {
-      const targetSpeed = this.getTargetSpeed(event.target);
-
-      window.VSC.logger.info(`Media event ${event.type}: restoring speed to ${targetSpeed}`);
-      this.actionHandler.adjustSpeed(event.target, targetSpeed, { source: 'internal' });
+      this.applyLifecycleSpeed(event.type);
     };
 
     // Bind event handlers
     this.handlePlay = mediaEventAction.bind(this);
-    this.handleSeek = mediaEventAction.bind(this);
+    // Don't restore speed on seeked if the video hasn't loaded data yet —
+    // the player may still be initializing.
+    this.handleSeek = (event) => {
+      if (event.target.readyState < 2) {
+        return;
+      }
+      mediaEventAction.call(this, event);
+    };
 
     // Add essential event listeners for speed restoration
     this.video.addEventListener('play', this.handlePlay);
     this.video.addEventListener('seeked', this.handleSeek);
 
-    window.VSC.logger.debug(
-      'Added essential media event handlers: play, seeked'
-    );
+    window.VSC.logger.debug('Added essential media event handlers: play, seeked');
   }
 
   /**
@@ -268,6 +281,13 @@ class VideoController {
   remove() {
     window.VSC.logger.debug('Removing VideoController');
 
+    // A detached controller must not be retained or mutated by a pending
+    // visibility flash callback after its media/controller lifecycle ends.
+    if (this.div?.flashTimer !== undefined) {
+      clearTimeout(this.div.flashTimer);
+      this.div.flashTimer = undefined;
+    }
+
     // Remove DOM element
     if (this.div && this.div.parentNode) {
       this.div.remove();
@@ -280,6 +300,10 @@ class VideoController {
     if (this.handleSeek) {
       this.video.removeEventListener('seeked', this.handleSeek);
     }
+    if (this.handleLoadedMetadata) {
+      this.video.removeEventListener('loadedmetadata', this.handleLoadedMetadata);
+      this.handleLoadedMetadata = null;
+    }
 
     // Disconnect mutation observer
     if (this.targetObserver) {
@@ -290,6 +314,10 @@ class VideoController {
     if (window.VSC.stateManager) {
       window.VSC.stateManager.removeController(this.controllerId);
     }
+
+    // Release per-media conflict/timer/echo state before detaching the
+    // controller reference that EventManager uses to identify controlled media.
+    this.actionHandler?.eventManager?.arbitration?.release(this.video);
 
     // Remove reference from video element
     delete this.video.vsc;
@@ -353,16 +381,16 @@ class VideoController {
 
     // Special handling for audio elements - don't hide controllers for functional audio
     if (this.video.tagName === 'AUDIO') {
-      // For audio, only hide if manually hidden or if audio support is disabled
+      // Preserve startHidden; otherwise audio support controls automatic visibility.
       if (!this.config.settings.audioBoolean && !isCurrentlyHidden) {
         this.div.classList.add('vsc-hidden');
         window.VSC.logger.debug('Hiding audio controller - audio support disabled');
       } else if (
         this.config.settings.audioBoolean &&
         isCurrentlyHidden &&
-        !this.div.classList.contains('vsc-manual')
+        !this.config.settings.startHidden
       ) {
-        // Show audio controller if audio support is enabled and not manually hidden
+        // Keep the automatic layer current beneath any explicit override.
         this.div.classList.remove('vsc-hidden');
         window.VSC.logger.debug('Showing audio controller - audio support enabled');
       }
@@ -370,13 +398,8 @@ class VideoController {
     }
 
     // Original logic for video elements
-    if (
-      isVisible &&
-      isCurrentlyHidden &&
-      !this.div.classList.contains('vsc-manual') &&
-      !this.config.settings.startHidden
-    ) {
-      // Video became visible and controller is hidden (but not manually hidden and not set to start hidden)
+    if (isVisible && isCurrentlyHidden && !this.config.settings.startHidden) {
+      // Keep automatic visibility current beneath any explicit override.
       this.div.classList.remove('vsc-hidden');
       window.VSC.logger.debug('Showing controller - video became visible');
     } else if (!isVisible && !isCurrentlyHidden) {

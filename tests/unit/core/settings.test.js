@@ -10,18 +10,14 @@ import {
 } from '../../helpers/chrome-mock.js';
 import { vi } from 'vitest';
 
-// Load all required modules
+// These tests run with chrome.storage mock (extension context).
+// StorageManager detects chrome.storage and uses it directly.
 
 describe('Settings', () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     installChromeMock();
     resetMockStorage();
-
-    // Clear any injected settings for clean tests
-    if (window.VSC && window.VSC.StorageManager) {
-      window.VSC.StorageManager._injectedSettings = null;
-    }
   });
 
   afterEach(() => {
@@ -44,7 +40,7 @@ describe('Settings', () => {
 
     expect(settings).toBeDefined();
     expect(settings.enabled).toBe(true);
-    expect(settings.lastSpeed).toBe(1.0);
+    expect(settings.lastSpeed).toBeNull(); // no user choice yet
   });
 
   it('VideoSpeedConfig should save settings to storage', async () => {
@@ -223,29 +219,31 @@ describe('Settings', () => {
     window.VSC.matchSiteRule = original;
   });
 
-  it('siteDefaultSpeed is not set when siteRule matches with speed=null', async () => {
+  it('siteDefaultSpeed is null when siteRule matches with speed=null', async () => {
     const config = new window.VSC.VideoSpeedConfig();
     const original = window.VSC.matchSiteRule;
     window.VSC.matchSiteRule = () => ({ pattern: 'test.com', enabled: false, speed: null });
 
     await config.load();
-    expect(config.settings.siteDefaultSpeed).toBeUndefined();
+    // load() resets to an explicit null before matching (sticky-state fix)
+    expect(config.settings.siteDefaultSpeed).toBeNull();
 
     window.VSC.matchSiteRule = original;
   });
 
-  it('siteDefaultSpeed is not set when no rule matches', async () => {
+  it('siteDefaultSpeed is null when no rule matches', async () => {
     const config = new window.VSC.VideoSpeedConfig();
     const original = window.VSC.matchSiteRule;
     window.VSC.matchSiteRule = () => null;
 
     await config.load();
-    expect(config.settings.siteDefaultSpeed).toBeUndefined();
+    // load() resets to an explicit null before matching (sticky-state fix)
+    expect(config.settings.siteDefaultSpeed).toBeNull();
 
     window.VSC.matchSiteRule = original;
   });
 
-  it('lastSpeed reset to 1.0 when rememberSpeed is false', async () => {
+  it('lastSpeed reset to null when rememberSpeed is false', async () => {
     // Inject lastSpeed=1.5 into mock storage
     globalThis.chrome.storage.sync.get = (keys, callback) => {
       setTimeout(() => {
@@ -256,7 +254,7 @@ describe('Settings', () => {
 
     const config = new window.VSC.VideoSpeedConfig();
     await config.load();
-    expect(config.settings.lastSpeed).toBe(1.0);
+    expect(config.settings.lastSpeed).toBeNull();
   });
 
   it('lastSpeed preserved when rememberSpeed is true', async () => {
@@ -287,8 +285,8 @@ describe('Settings', () => {
 
     await config.load();
 
-    // lastSpeed should be reset to 1.0, siteDefaultSpeed should be 2.3
-    expect(config.settings.lastSpeed).toBe(1.0);
+    // Rule seeds lastSpeed as initial authority (F5 fix)
+    expect(config.settings.lastSpeed).toBe(2.3);
     expect(config.settings.siteDefaultSpeed).toBe(2.3);
 
     window.VSC.matchSiteRule = original;

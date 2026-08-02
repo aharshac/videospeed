@@ -418,7 +418,17 @@ function recordKeyPress(e) {
   // Capture v2 identity
   e.target.code = e.code;
   e.target.keyCode = e.keyCode;
-  e.target.displayKey = e.key;
+
+  // Display: use the layout map when available — it shows the actual character
+  // printed on the key for the user's current keyboard layout (e.g. "z" for the
+  // KeyW physical key on AZERTY). Fall back to displayKeyFromCode for Numpad keys
+  // where the layout map returns the same value as the main keyboard (both Enter
+  // and NumpadEnter map to "Enter" in the layout map, so we need the explicit
+  // "Num Enter" label from displayKeyFromCode to keep them visually distinct).
+  const isNumpad = e.code.startsWith('Numpad');
+  e.target.displayKey = isNumpad
+    ? window.VSC.Constants.displayKeyFromCode(e.code) || e.key
+    : layoutMap?.get(e.code) || window.VSC.Constants.displayKeyFromCode(e.code) || e.key;
 
   // Capture modifiers — only store object if any modifier is active
   const hasMod = e.ctrlKey || e.altKey || e.shiftKey || e.metaKey;
@@ -432,7 +442,7 @@ function recordKeyPress(e) {
     : undefined;
 
   // Display formatted shortcut
-  e.target.value = formatShortcutDisplay(e.key, e.target.modifiers);
+  e.target.value = formatShortcutDisplay(e.target.displayKey, e.target.modifiers);
   autoSizeKeyInput(e.target);
 
   // Show contextual warnings for problematic modifier combos
@@ -719,10 +729,10 @@ async function save_options() {
     const controllerButtonSize = Number(document.getElementById('controllerButtonSize').value);
     const logLevel = parseInt(document.getElementById('logLevel').value);
     const siteRules = collectSiteRules();
-    const controllerCSS = document.getElementById('controllerCSS').value;
+    const customCSS = document.getElementById('controllerCSS').value;
 
     // Validate CSS syntax — block save on parse error
-    if (!validateControllerCSS(controllerCSS)) {
+    if (!validateControllerCSS(customCSS)) {
       status.textContent = 'Error: Controller CSS has syntax errors. Fix them before saving.';
       status.classList.add('show', 'error');
       setTimeout(() => {
@@ -732,8 +742,8 @@ async function save_options() {
       return;
     }
 
-    // Byte-length guard for storage.sync (8KB per-item limit)
-    const cssByteSize = new Blob([controllerCSS]).size;
+    // Byte-length guard for chrome.storage.sync (8KB per-item limit)
+    const cssByteSize = new Blob([customCSS]).size;
     if (cssByteSize > 8192) {
       status.textContent = `Error: Controller CSS exceeds 8KB storage limit (${Math.round(cssByteSize / 1024)}KB). Reduce CSS size.`;
       status.classList.add('show', 'error');
@@ -760,8 +770,9 @@ async function save_options() {
       logLevel: logLevel,
       keyBindings: keyBindings,
       siteRules: siteRules,
-      controllerCSS: controllerCSS,
     };
+
+    settingsToSave.customCSS = customCSS;
 
     const ok = await window.VSC.videoSpeedConfig.save(settingsToSave);
 
@@ -803,8 +814,7 @@ async function restore_options() {
     document.getElementById('controllerOpacity').value = storage.controllerOpacity;
     document.getElementById('controllerButtonSize').value = storage.controllerButtonSize;
     document.getElementById('logLevel').value = storage.logLevel;
-    document.getElementById('controllerCSS').value =
-      storage.controllerCSS ?? window.VSC.Constants.DEFAULT_CONTROLLER_CSS;
+    document.getElementById('controllerCSS').value = storage.customCSS ?? '';
 
     // Render site rules
     const siteRules = storage.siteRules || window.VSC.Constants.DEFAULT_SETTINGS.siteRules;
@@ -1092,14 +1102,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Initial highlight + validation
   updateCSSHighlight();
   validateControllerCSS(cssTextarea.value);
-
-  document.getElementById('resetCSS').addEventListener('click', (e) => {
-    e.preventDefault();
-    document.getElementById('controllerCSS').value = window.VSC.Constants.DEFAULT_CONTROLLER_CSS;
-    updateCSSHighlight();
-    validateControllerCSS(window.VSC.Constants.DEFAULT_CONTROLLER_CSS);
-    markDirty();
-  });
 
   // About and feedback button event listeners
   document.getElementById('about').addEventListener('click', () => {

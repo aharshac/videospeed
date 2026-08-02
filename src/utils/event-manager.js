@@ -9,14 +9,17 @@ class EventManager {
     this.config = config;
     this.actionHandler = actionHandler;
     this.listeners = new Map();
-    this.coolDown = false;
 
     // Event deduplication to prevent duplicate key processing
     this.lastKeyEventSignature = null;
 
-    // Fight detection: track how many times a site resets our speed
-    this.fightCount = 0;
-    this.fightTimer = null;
+    // Decision core: classifier (gesture evidence -> verdicts) + arbiter
+    // (pure transition table). See docs/speed-arbitration.md. This module
+    // is an adapter: it owns DOM listeners and consumes the write-token
+    // echo filter; all accept/enforce/ignore decisions live in the
+    // arbiter, and fight/gesture/echo state lives on the arbitration
+    // adapter.
+    this.arbitration = new window.VSC.SpeedArbitration(config, this);
   }
 
   /**
@@ -26,6 +29,7 @@ class EventManager {
   setupEventListeners(document) {
     this.setupKeyboardShortcuts(document);
     this.setupRateChangeListener(document);
+    this.setupUserGestureListener(document);
   }
 
   /**
@@ -45,17 +49,21 @@ class EventManager {
 
     docs.forEach((doc) => {
       const keydownHandler = (event) => this.handleKeydown(event);
+      const keyupHandler = (event) => this.handleKeyup(event);
       doc.addEventListener('keydown', keydownHandler, true);
+      doc.addEventListener('keyup', keyupHandler, true);
 
-      // Store reference for cleanup
+      // Store references for cleanup. Keyup only retires the short-lived
+      // YouTube Space-hold signature; it never handles VSC shortcuts.
       if (!this.listeners.has(doc)) {
         this.listeners.set(doc, []);
       }
-      this.listeners.get(doc).push({
-        type: 'keydown',
-        handler: keydownHandler,
-        useCapture: true,
-      });
+      this.listeners
+        .get(doc)
+        .push(
+          { type: 'keydown', handler: keydownHandler, useCapture: true },
+          { type: 'keyup', handler: keyupHandler, useCapture: true }
+        );
     });
   }
 
@@ -69,8 +77,15 @@ class EventManager {
       `Processing keydown event: code=${event.code}, key=${event.key}, keyCode=${event.keyCode}`
     );
 
-    // IME composition guard — prevent shortcuts during CJK input
-    if (event.isComposing || event.keyCode === 229 || event.key === 'Process') {
+    // IME composition and dead key guard
+    // 'Process' / keyCode 229 = IME composition active (CJK input)
+    // 'Dead' = first keypress of a dead key sequence (e.g. ^ on French keyboard)
+    if (
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.key === 'Process' ||
+      event.key === 'Dead'
+    ) {
       return;
     }
 
@@ -80,6 +95,9 @@ class EventManager {
       return;
     }
     this.lastKeyEventSignature = eventSignature;
+
+    // Presence evidence regardless of what the key does (quiet axis).
+    this.arbitration.classifier.observeInput(event);
 
     // Ignore keydown event if typing in an input box
     if (this.isTypingContext(event.target)) {
@@ -105,12 +123,29 @@ class EventManager {
         event.stopPropagation();
       }
     } else {
+      // Unhandled key — possibly a native site shortcut. Whether it counts
+      // as gesture evidence is the classifier's ruling (native speed
+      // shortcuts and site signatures only, per PR #1563).
+      this.arbitration.classifier.observeUnhandledKey(event);
       window.VSC.logger.verbose(
         `No key binding found for code=${event.code}, keyCode=${event.keyCode}`
       );
     }
 
     return false;
+  }
+
+  /**
+   * Retire a native Space hold after its physical key release. The classifier
+   * owns host detection and media attribution; arbitration owns restoration.
+   * @param {KeyboardEvent} event
+   * @private
+   */
+  handleKeyup(event) {
+    const media = this.arbitration.classifier.observeKeyEnd(event);
+    if (media) {
+      this.arbitration.noteTemporaryOverrideEnd(media);
+    }
   }
 
   /**
@@ -194,6 +229,138 @@ class EventManager {
   }
 
   /**
+   * Feed user interactions that originate outside the VSC controller to the
+   * classifier's evidence ledger. Clicks on native speed UI land here;
+   * unhandled keys land in handleKeydown; pointer lifecycle events cover
+   * click-and-hold interactions (evidence only under TARGET_RULES, per
+   * PR #1555).
+   * The classifier — not this module — decides what counts as intent.
+   * @param {Document} document
+   * @private
+   */
+  setupUserGestureListener(document) {
+    const clickHandler = (event) => {
+      // Skip clicks on our own controller (shadow host retargeted at boundary)
+      if (event.target?.closest?.('vsc-controller')) {
+        return;
+      }
+      this.arbitration.classifier.observeClick(event, this.resolveGestureMedia(event));
+    };
+    const pointerDownHandler = (event) => {
+      if (event.target?.closest?.('vsc-controller')) {
+        return;
+      }
+      this.arbitration.classifier.observePointerDown(event, this.resolveGestureMedia(event));
+    };
+    // Do not filter terminal events by target: a pointer that began outside
+    // VSC can end on a captured/retargeted VSC node, and its hold must still
+    // be retired by pointer ID. The active local override remains until its
+    // following normal ratechange, which makes browser listener ordering safe.
+    // `lostpointercapture` is deliberately NOT a terminal signal: capture
+    // events are synthesized bookkeeping whose `buttons` value varies across
+    // browser builds, and YouTube can shed capture mid-hold. Real releases
+    // always reach these document-capture pointerup/pointercancel listeners.
+    const pointerEndHandler = (event) => {
+      for (const video of this.arbitration.classifier.observePointerEnd(event)) {
+        this.arbitration.noteTemporaryOverrideEnd(video);
+      }
+    };
+    // Browser focus/page lifecycle can swallow a physical terminal event.
+    // Do not let old hold evidence become indefinite across that boundary.
+    const clearTemporaryHolds = () => {
+      for (const video of this.arbitration.classifier.clearTemporaryHolds()) {
+        this.arbitration.noteTemporaryOverrideEnd(video);
+      }
+    };
+    const visibilityHandler = (event) => {
+      if (document.hidden) {
+        clearTemporaryHolds(event);
+      }
+    };
+    // Presence-only evidence for the quiet/activity axis: a single
+    // timestamp assignment per event. Deliberately coarse — no payloads are
+    // read (see classifier privacy note).
+    const inputHandler = (event) => {
+      this.arbitration.classifier.observeInput(event);
+    };
+    document.addEventListener('click', clickHandler, true);
+    document.addEventListener('pointerdown', pointerDownHandler, true);
+    document.addEventListener('pointerup', pointerEndHandler, true);
+    document.addEventListener('pointercancel', pointerEndHandler, true);
+    document.addEventListener('visibilitychange', visibilityHandler, true);
+    document.addEventListener('pointermove', inputHandler, { capture: true, passive: true });
+    // Do not observe `wheel` on document. In Chromium, registering the modern
+    // event there suppresses the legacy `mousewheel` fallback used by page
+    // controls such as Bilibili's web-fullscreen volume handler (#1598).
+    document.addEventListener('touchstart', inputHandler, { capture: true, passive: true });
+
+    if (!this.listeners.has(document)) {
+      this.listeners.set(document, []);
+    }
+    this.listeners
+      .get(document)
+      .push(
+        { type: 'click', handler: clickHandler, useCapture: true },
+        { type: 'pointerdown', handler: pointerDownHandler, useCapture: true },
+        { type: 'pointerup', handler: pointerEndHandler, useCapture: true },
+        { type: 'pointercancel', handler: pointerEndHandler, useCapture: true },
+        { type: 'visibilitychange', handler: visibilityHandler, useCapture: true },
+        { type: 'pointermove', handler: inputHandler, useCapture: true },
+        { type: 'touchstart', handler: inputHandler, useCapture: true }
+      );
+
+    const view = document.defaultView;
+    if (view) {
+      if (!this.listeners.has(view)) {
+        this.listeners.set(view, []);
+      }
+      // Bubble phase is load-bearing: `blur` does not bubble but DOES capture
+      // through window for every element-level focus change. A capture
+      // listener here fires when a press moves page focus, wiping hold
+      // evidence milliseconds after the pointerdown that armed it. Without
+      // capture, only a genuine window blur (app/tab switch) reaches this.
+      view.addEventListener('blur', clearTemporaryHolds);
+      view.addEventListener('pagehide', clearTemporaryHolds);
+      this.listeners
+        .get(view)
+        .push(
+          { type: 'blur', handler: clearTemporaryHolds, useCapture: false },
+          { type: 'pagehide', handler: clearTemporaryHolds, useCapture: false }
+        );
+    }
+  }
+
+  /**
+   * Associate a page gesture with a controlled media element only when the
+   * DOM path or current site handler identifies one unambiguous owner.
+   * Unresolved gestures deliberately retain the classifier's legacy
+   * document-level fallback scope.
+   * @param {Event} event
+   * @returns {HTMLMediaElement|null}
+   */
+  resolveGestureMedia(event) {
+    const mediaElements = window.VSC.stateManager
+      ? window.VSC.stateManager.getControlledElements()
+      : [];
+    if (mediaElements.length === 0) {
+      return null;
+    }
+
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+    const controlled = new Set(mediaElements);
+    const directMatches = new Set(path.filter((node) => controlled.has(node)));
+    if (directMatches.size === 1) {
+      return directMatches.values().next().value;
+    }
+    if (directMatches.size > 1 || mediaElements.length === 1) {
+      return null;
+    }
+
+    const resolved = window.VSC.siteHandlerManager?.resolveGestureMedia?.(event, mediaElements);
+    return controlled.has(resolved) ? resolved : null;
+  }
+
+  /**
    * Set up rate change event listener
    * @param {Document} document - Document to attach events to
    */
@@ -218,27 +385,6 @@ class EventManager {
    * @private
    */
   handleRateChange(event) {
-    if (this.coolDown) {
-      window.VSC.logger.debug('Rate change event blocked by cooldown');
-
-      // Get the video element to restore authoritative speed
-      const video = event.composedPath ? event.composedPath()[0] : event.target;
-
-      // RESTORE our authoritative value since external change already happened
-      if (video.vsc && this.config.settings.lastSpeed !== undefined) {
-        const authoritativeSpeed = this.config.settings.lastSpeed;
-        if (Math.abs(video.playbackRate - authoritativeSpeed) > 0.01) {
-          window.VSC.logger.info(
-            `Restoring speed during cooldown from external ${video.playbackRate} to authoritative ${authoritativeSpeed}`
-          );
-          window.VSC.siteHandlerManager.handleSpeedChange(video, authoritativeSpeed);
-        }
-      }
-
-      event.stopImmediatePropagation();
-      return;
-    }
-
     // Get the actual video element (handle shadow DOM)
     const video = event.composedPath ? event.composedPath()[0] : event.target;
 
@@ -248,9 +394,25 @@ class EventManager {
       return;
     }
 
-    // Check if this is our own event
+    // Echo filter: our own write coming back through the register. A
+    // consumed token identifies exactly one expected echo — unlike the
+    // legacy time-based cooldown, nothing genuinely external is ever
+    // masked, so reactive sites that rewrite the rate in response to our
+    // writes produce budget-accounted fight exchanges instead of an
+    // invisible write war.
+    if (this.arbitration.consumeEcho(video, video.playbackRate)) {
+      window.VSC.logger.debug('Ignoring own write echo (in-flight token consumed)');
+      // Filter the echo only from VSC's decision pipeline. Player listeners
+      // still need the native event to synchronize controls and auxiliary audio.
+      return;
+    }
+
+    // Belt: origin-tagged synthetic events. This extension no longer
+    // dispatches them (the token filter replaced that mechanism), but a
+    // stale page-world script from a previous version may still emit them
+    // during an extension update; the classifier's SELF verdict mirrors
+    // this guard.
     if (event.detail && event.detail.origin === 'videoSpeed') {
-      // This is our change, don't process it again
       window.VSC.logger.debug('Ignoring extension-originated rate change');
       return;
     }
@@ -260,7 +422,6 @@ class EventManager {
       window.VSC.logger.debug(
         'Ignoring external ratechange during video initialization (readyState < 1)'
       );
-      event.stopImmediatePropagation();
       return;
     }
 
@@ -271,73 +432,22 @@ class EventManager {
       window.VSC.logger.debug(
         `Ignoring external ratechange below MIN: raw=${rawExternalRate}, MIN=${min}`
       );
-      event.stopImmediatePropagation();
       return;
     }
 
-    // Fight detection: if site changed speed away from what we set, fight back
-    // with exponential backoff cooldown, then surrender after MAX_FIGHT_COUNT.
-    const authoritativeSpeed = this.config.settings.lastSpeed;
-
-    if (authoritativeSpeed && Math.abs(video.playbackRate - authoritativeSpeed) > 0.01) {
-      this.fightCount++;
-
-      // Reset fight count after a quiet period
-      if (this.fightTimer) {
-        clearTimeout(this.fightTimer);
-      }
-      this.fightTimer = setTimeout(() => {
-        this.fightCount = 0;
-        this.fightTimer = null;
-      }, EventManager.FIGHT_WINDOW_MS);
-
-      if (this.fightCount >= EventManager.MAX_FIGHT_COUNT) {
-        // Surrender — accept the site's speed
-        window.VSC.logger.info(
-          `Fight detection: surrendering after ${this.fightCount} resets. Accepting site speed ${video.playbackRate}`
-        );
-        this.fightCount = 0;
-        // Fall through to accept the external change below
-      } else {
-        // Fight back — restore our speed with exponential backoff
-        const cooldown = Math.min(
-          EventManager.BASE_COOLDOWN_MS * Math.pow(2, this.fightCount - 1),
-          EventManager.MAX_COOLDOWN_MS
-        );
-        window.VSC.logger.info(
-          `Fight detection: attempt ${this.fightCount}/${EventManager.MAX_FIGHT_COUNT}, re-applying ${authoritativeSpeed} (cooldown ${cooldown}ms)`
-        );
-        window.VSC.siteHandlerManager.handleSpeedChange(video, authoritativeSpeed);
-        this.refreshCoolDown(cooldown);
-        event.stopImmediatePropagation();
-        return;
-      }
-    }
-
-    if (this.actionHandler) {
-      this.actionHandler.adjustSpeed(video, video.playbackRate, {
-        source: 'external',
-      });
-    }
-
-    event.stopImmediatePropagation();
-  }
-
-  /**
-   * Start cooldown period to prevent event spam
-   */
-  refreshCoolDown(duration = EventManager.BASE_COOLDOWN_MS) {
-    window.VSC.logger.debug(`Begin refreshCoolDown (${duration}ms)`);
-
-    if (this.coolDown) {
-      clearTimeout(this.coolDown);
-    }
-
-    this.coolDown = setTimeout(() => {
-      this.coolDown = false;
-    }, duration);
-
-    window.VSC.logger.debug('End refreshCoolDown');
+    // Everything past the guards above is a genuine external change. The
+    // classifier turns gesture evidence into a verdict; the arbiter decides
+    // accept/enforce/ignore per docs/speed-arbitration.md; the adapter
+    // executes the effects (including fight-back mechanics). No decision
+    // logic lives in this module anymore.
+    const verdict = this.arbitration.classifier.classify({
+      media: video,
+      rate: video.playbackRate,
+      timeStamp: event.timeStamp,
+      readyState: video.readyState,
+      detail: event.detail,
+    });
+    this.arbitration.onExternalRate(video, event, verdict);
   }
 
   /**
@@ -356,16 +466,7 @@ class EventManager {
 
     this.listeners.clear();
 
-    if (this.coolDown) {
-      clearTimeout(this.coolDown);
-      this.coolDown = false;
-    }
-
-    if (this.fightTimer) {
-      clearTimeout(this.fightTimer);
-      this.fightTimer = null;
-    }
-    this.fightCount = 0;
+    this.arbitration.cleanup();
   }
 }
 
@@ -377,17 +478,9 @@ EventManager.modifiersMatch = function (mods, ctrl, alt, meta, shift) {
   return mods.ctrl === ctrl && mods.alt === alt && mods.meta === meta && mods.shift === shift;
 };
 
-// Base cooldown duration (ms) for ratechange handling; doubles each fight-back retry
-EventManager.BASE_COOLDOWN_MS = 200;
-
-// Maximum cooldown duration (ms) during fight-back backoff
-EventManager.MAX_COOLDOWN_MS = 2000;
-
-// Fight detection: surrender after this many rapid site-initiated resets
-EventManager.MAX_FIGHT_COUNT = 5;
-
-// Fight detection: reset fight count after this quiet period (ms)
-EventManager.FIGHT_WINDOW_MS = EventManager.MAX_COOLDOWN_MS + 1000;
+// Timing constants live where the state lives: gesture-window timing on
+// IntentClassifier; fight-window timing, the fight budget, and the echo
+// filter (write tokens) on SpeedArbitration/SpeedArbiter.
 
 // Create singleton instance
 window.VSC.EventManager = EventManager;

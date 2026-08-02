@@ -1,13 +1,12 @@
 {
   "name": "video-speed-controller",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Speed up, slow down, advance and rewind HTML5 audio/video with shortcuts",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs --browser=chrome,firefox",
     "build:chrome": "node scripts/build.mjs --browser=chrome",
     "build:firefox": "node scripts/build.mjs --browser=firefox",
-    "build:all": "node scripts/build.mjs --browser=chrome,firefox",
     "dev": "node scripts/build.mjs --browser=chrome --watch",
     "dev:chrome": "node scripts/build.mjs --browser=chrome --watch",
     "dev:firefox": "node scripts/build.mjs --browser=firefox --watch",
@@ -15,18 +14,18 @@
     "test": "vitest run",
     "test:unit": "vitest run tests/unit/",
     "test:integration": "vitest run tests/integration/",
+    "test:tlc": "node scripts/tlc.mjs",
     "test:e2e": "npm run build:chrome && node tests/e2e/run-e2e.js",
-    "test:e2e:firefox": "npm run build:firefox && node tests/e2e/run-e2e.js --firefox",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "serve": "python3 -m http.server 8000",
-    "lint": "eslint src/**/*.js tests/**/*.js",
-    "lint:fix": "eslint src/**/*.js tests/**/*.js --fix",
-    "format": "prettier --write src/**/*.js tests/**/*.js",
+    "lint": "eslint \"src/**/*.js\" \"tests/**/*.js\"",
+    "lint:fix": "eslint \"src/**/*.js\" \"tests/**/*.js\" --fix",
+    "format": "prettier --write \"src/**/*.js\" \"tests/**/*.js\"",
     "build:release": "RELEASE=1 node scripts/build.mjs --browser=chrome,firefox",
     "build:release:chrome": "RELEASE=1 node scripts/build.mjs --browser=chrome",
     "build:release:firefox": "RELEASE=1 node scripts/build.mjs --browser=firefox",
-    "prerelease": "npm run clean && npm test",
+    "prerelease": "npm run clean && npm run lint && npm test && npm run test:tlc",
     "release": "npm run build:release && node scripts/package-release.js",
     "release:github": "node scripts/github-release.js",
     "clean": "node scripts/clean.mjs dist release",
@@ -43,21 +42,23 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "archiver": "^7.0.1",
-    "esbuild": "^0.27.4",
-    "eslint": "^10.1.0",
-    "fs-extra": "^11.2.0",
-    "globals": "^17.4.0",
+    "archiver": "^8.0.0",
+    "esbuild": "^0.28.1",
+    "eslint": "^10.8.0",
+    "fs-extra": "^11.4.0",
+    "globals": "^17.8.0",
     "husky": "^9.1.7",
-    "jsdom": "^29.0.1",
-    "lint-staged": "^16.4.0",
-    "playwright": "^1.58.2",
-    "prettier": "^3.1.0",
-    "puppeteer": "^24.10.2",
-    "vitest": "^4.1.1"
+    "jsdom": "^30.0.1",
+    "lint-staged": "^17.2.0",
+    "prettier": "^3.9.6",
+    "puppeteer": "^25.4.0",
+    "vitest": "^4.1.10"
+  },
+  "dependencies": {
+    "webextension-polyfill": "^0.12.0"
   },
   "engines": {
-    "node": ">=22.13.0"
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
   "prettier": {
     "singleQuote": true,
@@ -65,8 +66,5 @@
     "tabWidth": 2,
     "trailingComma": "es5",
     "printWidth": 100
-  },
-  "dependencies": {
-    "webextension-polyfill": "^0.12.0"
   }
 }

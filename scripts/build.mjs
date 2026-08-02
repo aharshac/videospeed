@@ -17,23 +17,36 @@ const isRelease = process.env.RELEASE === '1';
 
 // Determine target browser(s) from --browser flag (default: chrome)
 const browserArg = process.argv.find((a) => a.startsWith('--browser='));
-const browserTargets = browserArg
-  ? browserArg.split('=')[1].split(',')
-  : ['chrome'];
+const browserTargets = browserArg ? browserArg.split('=')[1].split(',') : ['chrome'];
 
+// esbuild targets track each browser's minimum supported version, pinned by the
+// manifest overlays. Firefox 128 is the floor because declarative content
+// scripts gained the MAIN world there; see manifest.firefox.json.
 const BROWSER_CONFIG = {
   chrome: {
     target: 'chrome114',
     manifestOverlay: 'manifest.chrome.json',
   },
   firefox: {
-    target: 'firefox109',
+    target: 'firefox128',
     manifestOverlay: 'manifest.firefox.json',
   },
 };
 
+const common = {
+  bundle: true,
+  sourcemap: isRelease ? false : false, // set true locally if debugging
+  minify: isRelease,
+  platform: 'browser',
+  legalComments: 'none',
+  format: 'iife', // preserve side-effects and simple global init without ESM runtime
+  define: { 'process.env.NODE_ENV': '"production"' },
+};
+
 /**
- * Merge base manifest with browser-specific overlay and inject version.
+ * Merge the shared manifest with a browser-specific overlay and inject version.
+ * The base manifest holds everything portable; overlays supply the background
+ * shape (service worker vs. event page) and store/runtime metadata.
  */
 async function buildManifest(browserName, outDir) {
   const base = await fs.readJson(path.join(rootDir, 'manifest.json'));
@@ -59,7 +72,7 @@ async function copyStaticFiles(outDir) {
       'src/assets': path.join(outDir, 'assets'),
       'src/ui': path.join(outDir, 'ui'),
       'src/styles': path.join(outDir, 'styles'),
-      'LICENSE': path.join(outDir, 'LICENSE'),
+      LICENSE: path.join(outDir, 'LICENSE'),
       'CONTRIBUTING.md': path.join(outDir, 'CONTRIBUTING.md'),
       'PRIVACY.md': path.join(outDir, 'PRIVACY.md'),
       'README.md': path.join(outDir, 'README.md'),
@@ -94,16 +107,10 @@ async function buildForBrowser(browserName) {
   await buildManifest(browserName, outDir);
 
   const esbuildConfig = {
-    bundle: true,
-    sourcemap: isRelease ? false : false, // set true locally if debugging
-    minify: isRelease,
+    ...common,
     target: config.target,
-    platform: 'browser',
-    legalComments: 'none',
-    format: 'iife',
-    define: { 'process.env.NODE_ENV': '"production"' },
     entryPoints: {
-      content: 'src/entries/content-entry.js',
+      'content-bridge': 'src/entries/content-bridge.js',
       inject: 'src/entries/inject-entry.js',
       background: 'src/background.js',
       'ui/popup/popup': 'src/ui/popup/popup.js',
