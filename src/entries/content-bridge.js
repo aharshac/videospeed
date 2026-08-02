@@ -22,8 +22,38 @@ const SPEED_MAX = 16;
 const docEl = document.documentElement;
 let bridgeInitialized = false;
 
+/**
+ * Make a payload readable by MAIN-world listeners.
+ *
+ * Firefox isolates content-script objects from page scripts: a page listener
+ * that reads `event.detail` on an object we created here throws "Permission
+ * denied to access property". `cloneInto` exists only as a Firefox
+ * content-script global, so on Chrome — which has no such boundary — this is
+ * the identity function and behavior is unchanged.
+ *
+ * A clone failure returns undefined rather than the unreadable original, so
+ * the MAIN side takes its documented empty-payload path (fail closed) instead
+ * of throwing inside a listener and leaving a promise unsettled.
+ *
+ * @param {*} detail
+ * @returns {*} A page-readable payload, or undefined if it cannot be cloned.
+ */
+function toPageDetail(detail) {
+  if (typeof cloneInto !== 'function') {
+    return detail;
+  }
+  try {
+    return cloneInto(detail, window);
+  } catch (error) {
+    console.error('[VSC] Bridge: could not clone payload into page context:', error?.message);
+    return undefined;
+  }
+}
+
 function dispatchAbort() {
-  docEl.dispatchEvent(new CustomEvent('VSC_SETTINGS_READY', { detail: { abort: true } }));
+  docEl.dispatchEvent(
+    new CustomEvent('VSC_SETTINGS_READY', { detail: toPageDetail({ abort: true }) })
+  );
 }
 
 function init() {
@@ -76,10 +106,10 @@ function init() {
         bridgeActive = true;
         docEl.dispatchEvent(
           new CustomEvent('VSC_SETTINGS_READY', {
-            detail: {
+            detail: toPageDetail({
               settings: publicSettings,
               hostname: location.hostname.replace(/^www\./, ''),
-            },
+            }),
           })
         );
       },
@@ -98,7 +128,9 @@ function init() {
       }
       if (enabledChange?.newValue === false) {
         bridgeActive = false;
-        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: { type: 'VSC_TEARDOWN' } }));
+        docEl.dispatchEvent(
+          new CustomEvent('VSC_MESSAGE', { detail: toPageDetail({ type: 'VSC_TEARDOWN' }) })
+        );
         return;
       }
       if (!bridgeActive) {
@@ -109,13 +141,15 @@ function init() {
       delete relayChanges.enabled;
       delete relayChanges.blacklist;
       if (Object.keys(relayChanges).length > 0) {
-        docEl.dispatchEvent(new CustomEvent('VSC_STORAGE_CHANGED', { detail: relayChanges }));
+        docEl.dispatchEvent(
+          new CustomEvent('VSC_STORAGE_CHANGED', { detail: toPageDetail(relayChanges) })
+        );
       }
     });
 
     browser.runtime.onMessage.addListener((request) => {
       if (bridgeActive) {
-        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: request }));
+        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: toPageDetail(request) }));
       }
     });
 

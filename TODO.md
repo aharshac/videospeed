@@ -23,6 +23,11 @@ two-world (`world: "MAIN"`) architecture into the Firefox branch.
       verified only by unit tests and manual loading. Re-add a real harness before
       claiming Firefox E2E parity.
 
+      This matters most for the compartment boundary: `toPageDetail()` in
+      `entries/content-bridge.js` is unit-tested with a stubbed `cloneInto`, but
+      no test has ever run against Gecko's real content-script/page isolation.
+      That boundary silently disabled the whole extension once already.
+
 - [ ] **`build:release` scripts use POSIX env syntax — broken on Windows**
       `package.json`: `"build:release": "RELEASE=1 node scripts/build.mjs ..."` — the
       `RELEASE=1` prefix is POSIX-only. On Windows (cmd/PowerShell), this fails with
